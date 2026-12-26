@@ -1,0 +1,15 @@
+[package]
+name = "logisim-cli"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "Headless Logisim-RS: truth tables, clocked runs and Verilog export"
+
+[[bin]]
+name = "logisim-cli"
+path = "src/main.rs"
+
+[dependencies]
+logisim-core = { path = "../logisim-core" }
+logisim-circ = { path = "../logisim-circ" }
+logisim-hdl = { path = "../logisim-hdl" }
