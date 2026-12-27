@@ -9,7 +9,7 @@ source, so existing circuits open, wire up and behave the same way.
 
 The three goals of this rewrite:
 
-| Goal | Where it stands (milestone 2) |
+| Goal | Where it stands |
 |---|---|
 | **Faster simulation** | A single-threaded event-driven engine works on bit-level nets. Splitters, tunnels and subcircuit boundaries are resolved before simulation starts, so they cost nothing while it runs. It is **10–20× faster** than Logisim-Evolution 4.1.0 on the benchmarks below, and large hierarchical designs need a few bytes per gate. |
 | **Modern, snappier UI** | An immediate-mode GPU canvas (egui) with smooth zoom and pan, live wire colours, hover inspection of values, undo/redo, and dark and light themes. |
@@ -28,6 +28,11 @@ cargo run --release -p logisim-cli -- verilog examples/counter4.circ -o counter4
 cargo run --release -p logisim-cli -- bench   some_design.circ            # until output "halt" = 1
 cargo run --release -p logisim-cli -- analyze examples/full_adder.circ     # minimized expressions
 cargo run --release -p logisim-cli -- synth   exprs.txt -o logic.circ      # "y = a b + c'" → circuit
+cargo run --release -p logisim-cli -- test    examples/full_adder.circ examples/full_adder.test.txt
+
+# Editor binary, without opening a window
+cargo run --release -p logisim-app -- examples/counter4.circ --export counter4.svg   # or .png [--scale 3]
+cargo run --release -p logisim-app -- examples/counter4.circ --test examples/counter4.test.txt  # opens with results
 ```
 
 On Linux you need the usual X11/Wayland libraries, which any desktop already has.
@@ -50,6 +55,10 @@ Open and save dialogs use the XDG desktop portal.
 | RAM / ROM | Poke one (or **Edit contents…** in its properties) to open the hex editor. Type hex digits; arrows move; Open/Save use Logisim's `v2.0 raw` format |
 | Button / DIP switch | Poke tool: hold the mouse on a button; click a switch to flip it |
 | Analysis | **Analyze** in the toolbar shows the truth table and minimized expressions. Edit the table or type expressions, then **Build circuit** |
+| Keyboard component | Poke it (it gets a blue outline), then type: letters, Enter and Backspace go into its buffer. Esc or clicking elsewhere stops typing |
+| Timing diagram | **Simulate → Timing diagram…** records the labelled pins and the clocks at every tick or input change. Choose signals under **Signals…**, drag or scroll to move along, Ctrl+scroll to zoom, hover to read values, **Export VCD…** for GTKWave and other viewers |
+| Test vectors | **Project → Test vector…** loads a Logisim test-vector file and runs it against the circuit; failed cells show the value the circuit produced. **Run** re-runs after edits |
+| Export image | **File → Export image…** saves the circuit as SVG or PNG, with its current values and theme |
 
 Hover over any wire or port to see its value in binary, hex and decimal. Orange wires
 mark bit-width conflicts. A red status line means the circuit is oscillating. Wires
@@ -59,6 +68,7 @@ attached to a component stretch to follow it when you move or rotate it.
 |---|---|
 | ![Inside a subcircuit instance](docs/inside-subcircuit.png) | ![Counter, ROM font, RAM, button and DIP switches](docs/memory-demo.png) |
 | ![Combinational analysis](docs/analysis.png) | ![Wires stretching while a gate is dragged](docs/wire-stretch.png) |
+| ![Timing diagram of the 4-bit counter](docs/timing-diagram.png) | ![Test vector results](docs/test-vector.png) |
 
 ## Workspace layout
 
@@ -73,8 +83,12 @@ scripts/
   difftest.py       compare truth tables with the real Logisim-Evolution (-tty table)
   verilog_check.py  check exported Verilog against the simulator with Yosys
   seqtest.py        compare clocked circuits tick by tick with Logisim-Evolution
+  verilog_seqcheck.py  check exported Verilog of clocked circuits cycle by cycle (Yosys sat)
+  tvtest.py         compare test-vector runs with Logisim-Evolution (-w)
+  Dump.java         print every port position Logisim computes (geometry check)
 examples/           half adder, full adder (subcircuits), 4-bit counter, memory demo,
-                    a splitter test from Logisim's repo
+                    I/O demo (keyboard → TTY, shift register → LED matrix, random digit),
+                    a splitter test from Logisim's repo, and test vectors for two of them
 ```
 
 How a design flows through the crates: the editable `Circuit` (components and wires) becomes
@@ -95,18 +109,22 @@ Plexers: Multiplexer, Demultiplexer, Decoder (1–5 select bits, enable, three-s
 disabled-output options), Priority Encoder, Bit Selector.
 Arithmetic: Adder, Subtractor, Multiplier, Divider, Negator, Comparator (two's complement or
 unsigned), Shifter (logical, arithmetic, rotate).
-Memory: D, T, J-K and S-R flip-flops, Register, Counter (all goal behaviours), ROM, RAM
-(separate, bidirectional and bus-controlled data, edge or level trigger, async read, clear
-pin). Flip-flops, registers and counters have both appearances and edge or level triggers.
+Memory: D, T, J-K and S-R flip-flops, Register, Counter (all goal behaviours), Shift
+Register (1–64 stages, parallel load), Random Generator (Logisim 4.1.0's sequence for a
+given seed), ROM, RAM (separate, bidirectional and bus-controlled data, edge or level
+trigger, async read, clear pin, multi-word lines of 2/4/8 words with line enables and
+misaligned access, byte enables). Flip-flops, registers and counters have both appearances
+and edge or level triggers.
 I/O: Button, DIP Switch, LED, 7-Segment Display (separate or bus inputs, active low), Hex
-Digit Display. Base: Text.
+Digit Display, Keyboard (type into it in the editor), TTY, LED Matrix (column, row and
+select inputs, persistence, three dot shapes). Base: Text.
 Subcircuits: classic, Logisim-Evolution (including fixed box width), Holy Cross and custom
 (`<appear>`) appearances, nested to any depth.
 
 Any other component still loads. It is drawn as a dashed placeholder, it is not simulated,
 and it is saved back unchanged, together with the other elements Logisim writes
 (`<options>`, `<toolbar>`, library tool defaults). Such files still open correctly in
-Logisim-Evolution. RAMs with multi-word lines or byte enables are kept this way too.
+Logisim-Evolution.
 
 ## How it was checked
 
@@ -114,20 +132,32 @@ Logisim-Evolution. RAMs with multi-word lines or byte enables are kept this way 
   combinational circuits that use every combinational component in every orientation, size
   and attribute combination, plus random subcircuits in every appearance. `difftest.py`
   compares the full truth tables against `java -jar logisim-evolution.jar -tty table`.
-  Result: **120 / 120 identical** for the milestone 2 sets (plus the 190 from milestone 1).
-* **Port geometry.** `gallery_gen` places 382 variants of every component, including
-  flip-flops, counters, RAM/ROM, I/O and subcircuits in all appearances and facings.
+  Result: **all identical** — 120 from milestone 2, 190 from milestone 1, and 50 more
+  that use ROMs with multi-word lines.
+* **Port geometry.** `gallery_gen` places 510 variants of every component, including
+  flip-flops, counters, shift registers, every RAM/ROM line and byte-enable layout, TTY,
+  LED matrix, keyboard and subcircuits in all appearances and facings.
   `scripts/Dump.java` loads the same file in Logisim and prints every port position:
-  all 382 match exactly.
+  all 510 match exactly.
 * **Clocked circuits.** `seq_gen` builds random circuits with flip-flops, registers,
-  counters and RAM, and `seqtest.py` compares every output after every tick with Logisim:
-  **57 / 60 identical**. The 3 that differ do so only before the first clock edge, where a
-  RAM or counter output reads "undefined" in Logisim-RS and "error" in Logisim.
+  counters, shift registers, random generators and RAM (including line and byte-enable
+  modes), and `seqtest.py` compares every output after every tick with Logisim:
+  **118 / 120 identical** for the new sets. The 2 that differ do so only before the first
+  clock edge, where a RAM output reads "undefined" in Logisim-RS and "error" in Logisim.
+  `vtest_gen` adds 14 directed tests of the new memories; all 14 match.
+* **Test vectors.** `tvtest.py` writes random test vectors (all number formats, don't-care
+  bits, `<DC>`, sets and sequences) and compares every reported failure with Logisim's
+  `-w` option: **30 / 30** combinational circuits identical, including the files both
+  reject. For clocked circuits **38 / 44** are identical; all differences are on the
+  first row after a reset in circuits with RAM, where Logisim leaves the RAM output
+  undefined and Logisim-RS shows the cleared memory.
 * **Verilog.** `verilog_check.py` synthesizes the exported modules with Yosys and evaluates
-  every truth-table row: **125 / 126 match** the simulator. The exception passes a floating
-  (Z) signal into logic, which hardware can't represent.
+  every truth-table row: **253 / 256 match** the simulator. The exceptions pass a floating
+  (Z) signal into logic, which hardware can't represent. `verilog_seqcheck.py` runs
+  clocked designs cycle by cycle with Yosys `sat -seq`: the 14 directed memory tests all
+  match, and 73 of 79 random designs do; the rest differ only in undefined start-up values.
 * **Analysis.** Circuits built from expressions give the same truth table in Logisim.
-* **Unit tests.** `cargo test --workspace` runs 26 tests.
+* **Unit tests.** `cargo test --workspace` runs 30 tests, including a VCD round trip.
 
 ```sh
 cargo run --release -p logisim-cli --example fuzz_gen -- /tmp/fuzz 50
@@ -191,15 +221,21 @@ circuits (truth tables and 80-tick traces): all outputs are identical.
   the RAM's bus-controlled mode also come from the main branch.
 * Before the first clock edge, a synchronous RAM's output, and a counter that depends on
   it, can read "undefined" where Logisim shows "error".
-* Keyboard, TTY, joystick, LED matrix, random generator, shift register and the FPGA board
-  components are not simulated yet (see above).
+* In a test vector, the first row after a reset can show a RAM's cleared contents where
+  Logisim reports an undefined output.
+* The Random Generator reproduces Logisim 4.1.0's sequence. Newer Logisim versions use a
+  different generator, so their sequences differ. A seed of 0 picks a time-based seed in
+  both.
+* Joystick and the FPGA board components (buttons, switches, LEDs and displays tied to
+  board pins) are not simulated yet; they load, show as placeholders and save unchanged.
+* In exported Verilog, a Keyboard, TTY or LED Matrix becomes ports of the top module,
+  so it can be wired to real hardware or a testbench.
 
 ## Roadmap
 
-1. **Editor.** A timing-diagram (waveform) view and time-travel stepping, a custom
-   appearance editor, label font and position editing, and test vectors.
-2. **More components.** Shift register, random generator, Keyboard/TTY, LED matrix,
-   multi-word RAM lines and byte enables.
+1. **Editor.** Time-travel stepping (scrub back through the timing diagram), a custom
+   appearance editor, label font and position editing, printing.
+2. **More components.** Joystick and the FPGA board I/O components.
 3. **Speed.** Levelised evaluation of combinational logic, word-level nets for wide buses,
    and parallel simulation of independent subcircuits.
 4. **FPGA flow.** Board pin mapping and constraint export (XDC/PCF/QSF), a testbench

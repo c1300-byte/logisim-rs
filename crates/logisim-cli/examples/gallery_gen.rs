@@ -130,8 +130,91 @@ fn main() {
                         }
                     }
                 }
+                // line enables with multi-word lines, and byte enables
+                for bus in [RamBus::Separate, RamBus::Bidir] {
+                    for line in [1u8, 2, 4, 8] {
+                        for (classic, lvl, w) in
+                            [(false, false, 8u8), (true, false, 1), (false, true, 16)]
+                        {
+                            let mut k = base.clone();
+                            k.attrs.bus = bus;
+                            k.attrs.line_enables = true;
+                            k.attrs.line = line;
+                            k.attrs.classic = classic;
+                            k.attrs.level = lvl;
+                            k.attrs.width = w;
+                            k.attrs.clear_pin = line == 2;
+                            extra.push(k);
+                        }
+                    }
+                    for (w, lvl, classic) in [
+                        (9u8, false, false),
+                        (16, false, true),
+                        (32, false, false),
+                        (64, false, true),
+                        (16, true, false),
+                    ] {
+                        let mut k = base.clone();
+                        k.attrs.bus = bus;
+                        k.attrs.byte_enables = true;
+                        k.attrs.width = w;
+                        k.attrs.level = lvl;
+                        k.attrs.classic = classic;
+                        extra.push(k);
+                    }
+                }
+            }
+            Kind::ShiftRegister => {
+                for (len, par, w) in [
+                    (1u8, true, 1u8),
+                    (3, true, 4),
+                    (5, false, 8),
+                    (12, true, 16),
+                ] {
+                    for classic in [false, true] {
+                        let mut k = base.clone();
+                        k.attrs.length = len;
+                        k.attrs.parallel = par;
+                        k.attrs.width = w;
+                        k.attrs.classic = classic;
+                        extra.push(k);
+                    }
+                }
+            }
+            Kind::Tty => {
+                for (r, cl) in [(1u8, 1u8), (2, 3), (12, 40), (24, 80)] {
+                    let mut k = base.clone();
+                    k.attrs.rows = r;
+                    k.attrs.cols = cl;
+                    extra.push(k);
+                }
+            }
+            Kind::LedMatrix => {
+                for input in 0..3u8 {
+                    for (r, cl) in [(1u8, 4u8), (7, 5), (8, 8), (3, 12)] {
+                        for bl in [true, false] {
+                            let mut k = base.clone();
+                            k.attrs.matrix_input = input;
+                            k.attrs.rows = r;
+                            k.attrs.cols = cl;
+                            k.attrs.select_bl = bl;
+                            extra.push(k);
+                        }
+                    }
+                }
             }
             Kind::Rom | Kind::Counter => {
+                if kind == Kind::Rom {
+                    for line in [2u8, 4, 8] {
+                        for (w, classic) in [(1u8, false), (8, true), (16, false)] {
+                            let mut k = base.clone();
+                            k.attrs.line = line;
+                            k.attrs.width = w;
+                            k.attrs.classic = classic;
+                            extra.push(k);
+                        }
+                    }
+                }
                 for w in [1u8, 3, 12, 20] {
                     for classic in [false, true] {
                         let mut k = base.clone();

@@ -591,7 +591,7 @@ fn component_from_attrs(
                 _ => false,
             },
             "select" if is_plexer(kind) => n().map(|x| a.select = x.clamp(1, 5) as u8).is_some(),
-            "selloc" if is_plexer(kind) => {
+            "selloc" if is_plexer(kind) || kind == Kind::LedMatrix => {
                 a.select_bl = v != "tr";
                 true
             }
@@ -614,7 +614,7 @@ fn component_from_attrs(
                 a.classic = v == "classic";
                 true
             }
-            "trigger" if kind.has_appearance() => {
+            "trigger" if kind.has_appearance() || matches!(kind, Kind::Keyboard | Kind::Tty) => {
                 (a.falling, a.level) = match v {
                     "falling" => (true, false),
                     "high" => (false, true),
@@ -700,12 +700,65 @@ fn component_from_attrs(
                 a.clear_pin = v == "true";
                 true
             }
-            "enables" if kind == Kind::Ram && v != "byte" => {
-                return Err("uses line enables, which are not supported yet".into())
+            "enables" if kind == Kind::Ram => {
+                a.line_enables = v == "line";
+                true
             }
-            "line" if matches!(kind, Kind::Rom | Kind::Ram) && v != "single" => {
-                return Err("uses multi-word lines, which are not supported yet".into())
+            "line" if matches!(kind, Kind::Rom | Kind::Ram) => {
+                a.line = match v {
+                    "dual" => 2,
+                    "quad" => 4,
+                    "octo" => 8,
+                    _ => 1,
+                };
+                true
             }
+            "misaligned" if matches!(kind, Kind::Rom | Kind::Ram) => {
+                a.misaligned = v == "true";
+                true
+            }
+            "byteenables" if kind == Kind::Ram => {
+                a.byte_enables = v == "byteEnables";
+                true
+            }
+            "length" if kind == Kind::ShiftRegister => {
+                n().map(|x| a.length = x.clamp(1, 64) as u8).is_some()
+            }
+            "parallel" if kind == Kind::ShiftRegister => {
+                a.parallel = v == "true";
+                true
+            }
+            "seed" if kind == Kind::Random => n().map(|x| a.seed = x).is_some(),
+            "buflen" if kind == Kind::Keyboard => {
+                n().map(|x| a.buflen = x.clamp(1, 256) as u16).is_some()
+            }
+            "rows" if kind == Kind::Tty => n().map(|x| a.rows = x.clamp(1, 48) as u8).is_some(),
+            "cols" if kind == Kind::Tty => n().map(|x| a.cols = x.clamp(1, 120) as u8).is_some(),
+            "matrixrows" if kind == Kind::LedMatrix => {
+                n().map(|x| a.rows = x.clamp(1, 64) as u8).is_some()
+            }
+            "matrixcols" if kind == Kind::LedMatrix => {
+                n().map(|x| a.cols = x.clamp(1, 64) as u8).is_some()
+            }
+            "inputtype" if kind == Kind::LedMatrix => {
+                a.matrix_input = match v {
+                    "row" => 1,
+                    "select" => 2,
+                    _ => 0,
+                };
+                true
+            }
+            "dotshape" if kind == Kind::LedMatrix => {
+                a.dot_shape = match v {
+                    "circle" => 0,
+                    "clusterSegment" => 2,
+                    _ => 1,
+                };
+                true
+            }
+            "persist" if kind == Kind::LedMatrix => n()
+                .map(|x| a.persist = x.clamp(0, u32::MAX as i64) as u32)
+                .is_some(),
             "number" if kind == Kind::DipSwitch => {
                 n().map(|x| a.count = x.clamp(1, 32) as u8).is_some()
             }
@@ -733,15 +786,6 @@ fn component_from_attrs(
         if !handled {
             a.extra.push((k.clone(), v.to_string()));
         }
-    }
-    if kind == Kind::Ram
-        && a.width > 8
-        && raw
-            .iter()
-            .any(|(k, v)| k == "byteenables" && v == "byteEnables")
-        && !a.level
-    {
-        return Err("uses byte-enable pins, which are not supported yet".into());
     }
     if let Some(cs) = contents {
         // the header's sizes may lag the attributes; data width from the attribute wins
@@ -789,6 +833,15 @@ fn is_new_kind(k: Kind) -> bool {
             | Kind::Foreign
             | Kind::Subcircuit
     )
+}
+
+fn line_name(n: u8) -> &'static str {
+    match n {
+        2 => "dual",
+        4 => "quad",
+        8 => "octo",
+        _ => "single",
+    }
 }
 
 fn is_plexer(k: Kind) -> bool {
@@ -931,6 +984,11 @@ fn component_attrs(c: &Component) -> Vec<(String, String)> {
                 put("trigger", trig.into());
             }
             match k {
+                Kind::ShiftRegister => {
+                    put("length", a.length.to_string());
+                    put("parallel", a.parallel.to_string());
+                }
+                Kind::Random => put("seed", a.seed.to_string()),
                 Kind::Counter => {
                     put(
                         "max",
@@ -954,10 +1012,26 @@ fn component_attrs(c: &Component) -> Vec<(String, String)> {
                             }
                             .into(),
                         );
-                        put("enables", "byte".into());
-                        put("line", "single".into());
+                        put(
+                            "enables",
+                            if a.line_enables { "line" } else { "byte" }.into(),
+                        );
                         put("clearpin", a.clear_pin.to_string());
-                        if !a.level {
+                        if a.line_enables {
+                            put("line", line_name(a.line).into());
+                            put("misaligned", a.misaligned.to_string());
+                        } else if a.width >= 9 && !a.level {
+                            put(
+                                "byteenables",
+                                if a.byte_enables {
+                                    "byteEnables"
+                                } else {
+                                    "NobyteEnables"
+                                }
+                                .into(),
+                            );
+                        }
+                        if !a.level && !a.line_enables {
                             put("asyncread", a.async_read.to_string());
                             if !a.async_read {
                                 put(
@@ -966,6 +1040,10 @@ fn component_attrs(c: &Component) -> Vec<(String, String)> {
                                 );
                             }
                         }
+                    }
+                    if k == Kind::Rom {
+                        put("line", line_name(a.line).into());
+                        put("misaligned", a.misaligned.to_string());
                     }
                     if k == Kind::Rom || !a.contents.is_empty() {
                         put("contents", a.contents.to_attr(a.addr_width, a.width));
@@ -1016,6 +1094,35 @@ fn component_attrs(c: &Component) -> Vec<(String, String)> {
             put("busside", a.facing.name().into());
         }
         Kind::HexDigit => put("decimalPoint", a.dp.to_string()),
+        Kind::Keyboard => {
+            put("buflen", a.buflen.to_string());
+            put(
+                "trigger",
+                if a.falling { "falling" } else { "rising" }.into(),
+            );
+        }
+        Kind::Tty => {
+            put("rows", a.rows.to_string());
+            put("cols", a.cols.to_string());
+            put(
+                "trigger",
+                if a.falling { "falling" } else { "rising" }.into(),
+            );
+        }
+        Kind::LedMatrix => {
+            put(
+                "inputtype",
+                ["column", "row", "select"][a.matrix_input.min(2) as usize].into(),
+            );
+            put("matrixcols", a.cols.to_string());
+            put("matrixrows", a.rows.to_string());
+            put("selloc", if a.select_bl { "bl" } else { "tr" }.into());
+            put("persist", a.persist.to_string());
+            put(
+                "dotshape",
+                ["circle", "square", "clusterSegment"][a.dot_shape.min(2) as usize].into(),
+            );
+        }
         Kind::Button if a.active_low => put("press", "passive".into()),
         Kind::Text => put("text", a.text.clone()),
         _ => {}
@@ -1221,8 +1328,9 @@ mod tests {
   <lib desc="#Memory" name="4"><tool name="ROM"><a name="contents">addr/data: 8 8
 0
 </a></tool></lib>
+  <lib desc="#I/O" name="5"/>
   <circuit name="main">
-    <comp lib="4" loc="(300,200)" name="Shift Register"><a name="length" val="10"/></comp>
+    <comp lib="5" loc="(300,200)" name="Joystick"><a name="bits" val="3"/></comp>
     <comp loc="(500,200)" name="alu"/>
   </circuit>
   <circuit name="alu"/>
@@ -1230,8 +1338,8 @@ mod tests {
         let (p, rep) = load(xml).unwrap();
         assert_eq!(rep.warnings.len(), 1, "{:?}", rep.warnings);
         let out = save(&p);
-        assert!(out.contains("name=\"Shift Register\""));
-        assert!(out.contains("<a name=\"length\" val=\"10\"/>"));
+        assert!(out.contains("name=\"Joystick\""));
+        assert!(out.contains("<a name=\"bits\" val=\"3\"/>"));
         assert!(out.contains("<comp loc=\"(500,200)\" name=\"alu\"/>"));
         assert!(out.contains("<tool name=\"ROM\">"));
     }

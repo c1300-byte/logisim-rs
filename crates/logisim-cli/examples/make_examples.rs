@@ -263,10 +263,96 @@ fn memory_demo() -> Project {
     }
 }
 
+/// Keyboard echoed to a TTY, a shift register scrolling across an LED matrix,
+/// and a random generator on a hex display.
+fn io_demo() -> Project {
+    let mut c = Circuit::new("main");
+    let mut clk = Component::new(Kind::Clock, Pt::new(60, 60));
+    clk.attrs.label = "clk".into();
+    hook(&mut c, clk, &[("clk", "clk")]);
+    // keyboard → TTY: each clock edge moves one waiting character to the screen
+    let kb = Component::new(Kind::Keyboard, Pt::new(100, 200));
+    hook(
+        &mut c,
+        kb,
+        &[
+            ("clk", "clk"),
+            ("read", "avail"),
+            ("avail", "avail"),
+            ("data", "char"),
+        ],
+    );
+    let mut tty = Component::new(Kind::Tty, Pt::new(420, 300));
+    tty.attrs.rows = 6;
+    tty.attrs.cols = 32;
+    hook(
+        &mut c,
+        tty,
+        &[("clk", "clk"), ("write", "avail"), ("data", "char")],
+    );
+    // shift register feeding the columns of an LED matrix
+    let mut sr = Component::new(Kind::ShiftRegister, Pt::new(100, 420));
+    sr.attrs.width = 7;
+    sr.attrs.length = 5;
+    sr.attrs.classic = true;
+    sr.normalize();
+    let mut map: Vec<(String, String)> = vec![
+        ("clk".into(), "clk".into()),
+        ("in".into(), "col_in".into()),
+        ("out".into(), "c4".into()),
+    ];
+    for i in 0..4 {
+        map.push((format!("q{i}"), format!("c{i}")));
+    }
+    let m: Vec<(&str, &str)> = map.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
+    hook(&mut c, sr, &m);
+    // the pattern fed in comes from a ROM indexed by a counter
+    let mut cnt = Component::new(Kind::Counter, Pt::new(80, 560));
+    cnt.attrs.width = 3;
+    cnt.attrs.max = 7;
+    hook(&mut c, cnt, &[("clk", "clk"), ("Q", "step")]);
+    let mut rom = Component::new(Kind::Rom, Pt::new(280, 560));
+    rom.attrs.addr_width = 3;
+    rom.attrs.width = 7;
+    rom.attrs.contents = Arc::new(MemImage::from_words(&[
+        0x08, 0x14, 0x22, 0x41, 0x22, 0x14, 0x08, 0x00,
+    ]));
+    hook(&mut c, rom, &[("A", "step"), ("D", "col_in")]);
+    let mut mx = Component::new(Kind::LedMatrix, Pt::new(640, 520));
+    mx.attrs.cols = 5;
+    mx.attrs.rows = 7;
+    mx.attrs.dot_shape = 0;
+    mx.normalize();
+    let ports = mx.ports();
+    for (i, pt) in ports.iter().enumerate() {
+        tun(&mut c, mx.loc.add(pt.off), &format!("c{i}"), 7, Dir::North);
+    }
+    c.components.push(mx);
+    // random numbers on a hex display
+    let mut rnd = Component::new(Kind::Random, Pt::new(820, 360));
+    rnd.attrs.width = 4;
+    rnd.attrs.seed = 42;
+    hook(&mut c, rnd, &[("clk", "clk"), ("out", "rnd")]);
+    let hex = Component::new(Kind::HexDigit, Pt::new(1000, 520));
+    hook(&mut c, hex, &[("hex", "rnd")]);
+    let mut t = Component::new(Kind::Text, Pt::new(520, 40));
+    t.attrs.text = "Run the clock (Ctrl+K). Poke the keyboard (Ctrl+1, click it) and type.".into();
+    c.components.push(t);
+    Project {
+        circuits: vec![c],
+        main: 0,
+        ..Default::default()
+    }
+}
+
 fn main() {
     let dir = std::env::args().nth(1).expect("OUT_DIR");
     std::fs::create_dir_all(&dir).unwrap();
-    for (name, p) in [("full_adder", full_adder()), ("memory_demo", memory_demo())] {
+    for (name, p) in [
+        ("full_adder", full_adder()),
+        ("memory_demo", memory_demo()),
+        ("io_demo", io_demo()),
+    ] {
         std::fs::write(format!("{dir}/{name}.circ"), logisim_circ::save(&p)).unwrap();
     }
     for (name, c) in [("half_adder", half_adder()), ("counter4", counter())] {

@@ -20,7 +20,8 @@ fn usage() -> ExitCode {
         "usage:\n  logisim-cli info    FILE.circ\n  logisim-cli table   FILE.circ [CIRCUIT]\n  \
          logisim-cli run     FILE.circ [CIRCUIT] --ticks N [--set name=value,...]\n  \
          logisim-cli verilog FILE.circ [CIRCUIT] [-o OUT.v]\n  logisim-cli bench   FILE.circ [CIRCUIT] [--ticks N]   (default: until output `halt` is 1)\n  \
-         logisim-cli analyze FILE.circ [CIRCUIT]\n  logisim-cli synth   EXPRS.txt -o OUT.circ"
+         logisim-cli analyze FILE.circ [CIRCUIT]\n  logisim-cli synth   EXPRS.txt -o OUT.circ\n  \
+         logisim-cli test    FILE.circ VECTOR.txt [--circuit CIRCUIT]   (exit code = failed rows)"
     );
     ExitCode::from(2)
 }
@@ -84,6 +85,7 @@ fn main() -> ExitCode {
     let mut ticks = 0u64;
     let mut sets: Vec<(String, u64)> = vec![];
     let mut out_path: Option<&str> = None;
+    let mut vector: Option<&str> = None;
     let mut i = 2;
     while i < args.len() {
         match args[i].as_str() {
@@ -103,6 +105,11 @@ fn main() -> ExitCode {
                 i += 1;
                 out_path = args.get(i).map(String::as_str);
             }
+            "--circuit" => {
+                i += 1;
+                circuit_name = args.get(i).map(String::as_str);
+            }
+            s if cmd == "test" && vector.is_none() && !s.starts_with('-') => vector = Some(s),
             s if circuit_name.is_none() && !s.starts_with('-') => circuit_name = Some(s),
             _ => return usage(),
         }
@@ -334,6 +341,46 @@ fn main() -> ExitCode {
                     println!("{line}");
                 }
             }
+        }
+        "test" => {
+            let Some(vpath) = vector else { return usage() };
+            let text = match std::fs::read_to_string(vpath) {
+                Ok(t) => t,
+                Err(e) => {
+                    eprintln!("error: {vpath}: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let tv = match logisim_core::testvec::TestVector::parse(&text) {
+                Ok(t) => t,
+                Err(e) => {
+                    eprintln!("error: {vpath}: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let rep = match logisim_core::testvec::run(&project, root, &tv) {
+                Ok(r) => r,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            for (ri, fails) in rep.rows.iter().enumerate() {
+                if fails.is_empty() {
+                    continue;
+                }
+                println!("row {} (line {}) failed:", ri + 1, tv.rows[ri].line);
+                for f in fails {
+                    println!(
+                        "  {} = {} (expected {})",
+                        tv.names[f.column],
+                        logisim_core::testvec::show(&f.got),
+                        f.expected
+                    );
+                }
+            }
+            println!("passed: {}, failed: {}", rep.passed, rep.failed);
+            return ExitCode::from(rep.failed.min(255) as u8);
         }
         "analyze" => match logisim_core::analysis::table_of(&project, root) {
             Ok(t) => {

@@ -18,6 +18,8 @@ use crate::analysis_ui::{AnalysisAction, AnalysisWin};
 use crate::draw::{self, CompView, Palette, Xf};
 use crate::hexedit::{HexAction, HexEdit, MemTarget};
 use crate::props;
+use crate::testvec_ui::TestVecWin;
+use crate::waveform::Waveform;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Tool {
@@ -65,12 +67,16 @@ pub struct App {
     /// Design instance being viewed (0 = root).
     inst: u32,
     held_button: Option<(u32, usize)>,
+    /// Keyboard component receiving typed characters (instance, component).
+    kbd_focus: Option<(u32, usize)>,
     /// Wire junction dots of the circuit being viewed (recomputed after edits).
     junctions: Vec<Pt>,
     /// When the running clock last advanced.
     last_clock: Option<std::time::Instant>,
     hex: Option<HexEdit>,
     analysis: Option<AnalysisWin>,
+    testvec: Option<TestVecWin>,
+    wave: Option<Waveform>,
     pan: Vec2,
     zoom: f32,
     tool: Tool,
@@ -116,10 +122,13 @@ impl App {
             inst_path: vec![],
             inst: 0,
             held_button: None,
+            kbd_focus: None,
             junctions: vec![],
             last_clock: None,
             hex: None,
             analysis: None,
+            testvec: None,
+            wave: None,
             pan: Vec2::new(40.0, 40.0),
             zoom: 1.0,
             tool: Tool::Select,
@@ -195,6 +204,16 @@ impl App {
         }
         self.nl = self.sim.design().netlists[self.cur].clone();
         self.junctions = junction_points(&self.project.circuits[self.cur]);
+        if self.kbd_focus.is_some_and(|(inst, ci)| {
+            inst != self.inst
+                || self.project.circuits[self.cur]
+                    .components
+                    .get(ci)
+                    .map(|k| k.kind)
+                    != Some(Kind::Keyboard)
+        }) {
+            self.kbd_focus = None;
+        }
     }
 
     /// Look inside subcircuit instance `ci` of the circuit being viewed.
@@ -408,6 +427,8 @@ impl App {
                 self.inst_path.clear();
                 self.hex = None;
                 self.analysis = None;
+                self.testvec = None;
+                self.wave = None;
                 self.undo.clear();
                 self.redo.clear();
                 self.clear_selection();
@@ -476,6 +497,8 @@ impl App {
         self.inst_path.clear();
         self.hex = None;
         self.analysis = None;
+        self.testvec = None;
+        self.wave = None;
         self.fresh_sim();
         self.pan = Vec2::new(40.0, 40.0);
         self.zoom = 1.0;
@@ -679,7 +702,38 @@ impl App {
                         .unwrap_or(true)
                 })
                 .unwrap_or(true);
-        if !text_focus && !hex_typing {
+        // a poked keyboard component takes typed characters
+        let kbd_typing = self.kbd_focus.is_some() && !text_focus;
+        if let (true, Some((inst, ci))) = (kbd_typing, self.kbd_focus) {
+            let (typed, esc) = ctx.input_mut(|i| {
+                let mut t = String::new();
+                for ev in &i.events {
+                    match ev {
+                        egui::Event::Text(s) => t.push_str(s),
+                        egui::Event::Key {
+                            key: Key::Enter,
+                            pressed: true,
+                            ..
+                        } => t.push('\n'),
+                        egui::Event::Key {
+                            key: Key::Backspace,
+                            pressed: true,
+                            ..
+                        } => t.push('\u{8}'),
+                        _ => {}
+                    }
+                }
+                let esc = i.consume_key(egui::Modifiers::NONE, Key::Escape);
+                (t, esc)
+            });
+            if esc {
+                self.kbd_focus = None;
+                self.set_status("Stopped typing into the keyboard.");
+            } else if !typed.is_empty() {
+                self.sim.keyboard_type(inst, ci, &typed);
+            }
+        }
+        if !text_focus && !hex_typing && !kbd_typing {
             let more = ctx.input_mut(|i| {
                 let mut acts: Vec<&'static str> = vec![];
                 for (k, n) in [
@@ -798,6 +852,62 @@ impl App {
         }
     }
 
+    /// Open the test-vector window with a file (from the command line).
+    pub fn open_testvec_path(&mut self, path: std::path::PathBuf) {
+        let mut w = TestVecWin::new(self.cur);
+        w.load(path);
+        w.run(&self.project);
+        self.testvec = Some(w);
+    }
+
+    fn export_image(&mut self) {
+        let name = self.circ().name.clone();
+        let Some(path) = rfd::FileDialog::new()
+            .set_file_name(format!("{name}.svg"))
+            .add_filter("SVG image", &["svg"])
+            .add_filter("PNG image", &["png"])
+            .save_file()
+        else {
+            return;
+        };
+        let scene = crate::export::Scene {
+            project: &self.project,
+            circuit: self.cur,
+            sim: &self.sim,
+            inst: self.inst,
+            nl: &self.nl,
+            junctions: &self.junctions,
+        };
+        let pal = if self.dark {
+            Palette::dark()
+        } else {
+            Palette::light()
+        };
+        match crate::export::write(&scene, pal, &path, 2.0) {
+            Ok(()) => self.set_status(format!("Saved {}", path.display())),
+            Err(e) => self.set_status(format!("Export failed: {e}")),
+        }
+    }
+
+    fn open_testvec(&mut self) {
+        if self.testvec.is_some() {
+            return;
+        }
+        let mut w = TestVecWin::new(self.cur);
+        if let Some(p) = rfd::FileDialog::new()
+            .add_filter("Test vector", &["txt", "tv", "vec"])
+            .add_filter("All files", &["*"])
+            .pick_file()
+        {
+            w.load(p);
+            w.run(&self.project);
+            if let Some(s) = w.summary() {
+                self.set_status(s);
+            }
+        }
+        self.testvec = Some(w);
+    }
+
     fn menu(&mut self, ui: &mut egui::Ui) {
         egui::menu::bar(ui, |ui| {
             ui.menu_button("File", |ui| {
@@ -822,6 +932,14 @@ impl App {
                 if ui.button("Export Verilog…  Ctrl+E").clicked() {
                     ui.close_menu();
                     self.export_verilog();
+                }
+                if ui
+                    .button("Export image…")
+                    .on_hover_text("Save this circuit as SVG or PNG, with its current values")
+                    .clicked()
+                {
+                    ui.close_menu();
+                    self.export_image();
                 }
                 ui.separator();
                 if ui.button("Quit").clicked() {
@@ -907,6 +1025,19 @@ impl App {
                     ui.close_menu();
                     self.sim.reset();
                 }
+                ui.separator();
+                if ui
+                    .button("Timing diagram…")
+                    .on_hover_text("Record pins and clocks over time; export VCD")
+                    .clicked()
+                {
+                    ui.close_menu();
+                    if self.wave.is_none() {
+                        let mut w = Waveform::new(&self.project, self.sim_root);
+                        w.sample(&self.project, &self.sim);
+                        self.wave = Some(w);
+                    }
+                }
             });
             ui.menu_button("Project", |ui| {
                 if ui.button("Add circuit").clicked() {
@@ -925,6 +1056,15 @@ impl App {
                 if ui.button("Build circuit from expressions…").clicked() {
                     ui.close_menu();
                     self.new_analysis();
+                }
+                ui.separator();
+                if ui
+                    .button("Test vector…")
+                    .on_hover_text("Check this circuit against a Logisim test-vector file")
+                    .clicked()
+                {
+                    ui.close_menu();
+                    self.open_testvec();
                 }
             });
             ui.menu_button("View", |ui| {
@@ -1736,9 +1876,16 @@ impl App {
     }
 
     fn poke(&mut self, x: f32, y: f32, pp: Pos2, xf: Xf) {
+        self.kbd_focus = None;
         let Some(ci) = self.comp_at(x, y) else { return };
         let comp = self.circ().components[ci].clone();
         match comp.kind {
+            Kind::Keyboard => {
+                self.kbd_focus = Some((self.inst, ci));
+                self.set_status(
+                    "Typing into the keyboard — Enter and Backspace are sent too. Esc stops.",
+                );
+            }
             Kind::Pin if !comp.attrs.output => {
                 if self.inst != 0 {
                     self.set_status(
@@ -1884,6 +2031,8 @@ impl App {
                     .get(i)
                     .map(|v| v.iter().map(|pc| pc.connected).collect())
                     .unwrap_or_default(),
+                tick: self.sim.ticks,
+                focused: self.kbd_focus == Some((self.inst, i)),
             };
             draw::component(p, xf, comp, &view, pal, 1.0);
             if selected {
@@ -1934,6 +2083,8 @@ impl App {
                 ports: vec![],
                 state: None,
                 connected: vec![],
+                tick: 0,
+                focused: false,
             };
             draw::component(p, xf, &ghost, &view, pal, 0.55);
         }
@@ -2047,6 +2198,23 @@ impl App {
             }
         }
         self.memory_window(ctx);
+        if let Some(mut w) = self.wave.take() {
+            let mut open = true;
+            w.show(ctx, &mut open, &self.project, self.dark);
+            if let Some(s) = w.status.take() {
+                self.set_status(s);
+            }
+            if open {
+                self.wave = Some(w);
+            }
+        }
+        if let Some(mut w) = self.testvec.take() {
+            let mut open = true;
+            w.show(ctx, &mut open, &self.project);
+            if open {
+                self.testvec = Some(w);
+            }
+        }
         if let Some(mut w) = self.analysis.take() {
             let mut open = true;
             let act = w.show(ctx, &mut open);
@@ -2114,7 +2282,7 @@ impl App {
 }
 
 /// Points where three or more wire ends and ports meet, including at least two wires.
-fn junction_points(c: &Circuit) -> Vec<Pt> {
+pub(crate) fn junction_points(c: &Circuit) -> Vec<Pt> {
     let mut ends: HashMap<Pt, (u32, u32)> = HashMap::new(); // (wire ends, ports)
     for w in &c.wires {
         ends.entry(w.a).or_default().0 += 1;
@@ -2211,6 +2379,9 @@ impl eframe::App for App {
             let slack = 0.005 * self.hz;
             while self.tick_accum + slack >= 1.0 && n < 20_000 {
                 self.sim.tick();
+                if let Some(w) = &mut self.wave {
+                    w.sample(&self.project, &self.sim);
+                }
                 self.tick_accum -= 1.0;
                 n += 1;
             }
@@ -2276,6 +2447,12 @@ impl eframe::App for App {
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
             .show(ctx, |ui| self.canvas(ui));
+        if let Some(w) = &mut self.wave {
+            if w.root != self.sim_root {
+                *w = Waveform::new(&self.project, self.sim_root);
+            }
+            w.sample(&self.project, &self.sim);
+        }
         self.dialogs(ctx);
     }
 }

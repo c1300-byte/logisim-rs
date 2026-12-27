@@ -59,6 +59,12 @@ pub enum Kind {
     DipSwitch,
     SevenSegment,
     HexDigit,
+    // ---- added in milestone 3
+    ShiftRegister,
+    Random,
+    Keyboard,
+    Tty,
+    LedMatrix,
     /// A component from a library we don't implement yet. Preserved on save.
     Foreign,
 }
@@ -161,6 +167,30 @@ pub struct Attrs {
     pub async_read: bool,
     pub read_after_write: bool,
     pub clear_pin: bool,
+    /// Words per memory line: 1, 2, 4 or 8 (Logisim "line").
+    pub line: u8,
+    /// RAM: line enables ("enables" = line) instead of byte mode.
+    pub line_enables: bool,
+    /// Multi-word lines may start at any address.
+    pub misaligned: bool,
+    /// RAM: byte-enable inputs (data wider than 8 bits, edge triggered).
+    pub byte_enables: bool,
+    // shift register
+    pub length: u8,
+    pub parallel: bool,
+    // random generator
+    pub seed: i64,
+    // keyboard
+    pub buflen: u16,
+    // TTY / LED matrix
+    pub rows: u8,
+    pub cols: u8,
+    /// LED matrix input: 0 columns, 1 rows, 2 select
+    pub matrix_input: u8,
+    /// LED matrix dot: 0 circle, 1 square, 2 padded square
+    pub dot_shape: u8,
+    /// LED matrix persistence, in clock ticks.
+    pub persist: u32,
     // I/O
     pub dp: bool,
     pub bus_input: bool,
@@ -219,6 +249,19 @@ impl Default for Attrs {
             async_read: false,
             read_after_write: true,
             clear_pin: false,
+            line: 1,
+            line_enables: false,
+            misaligned: false,
+            byte_enables: false,
+            length: 8,
+            parallel: true,
+            seed: 0,
+            buflen: 32,
+            rows: 8,
+            cols: 32,
+            matrix_input: 0,
+            dot_shape: 1,
+            persist: 0,
             dp: true,
             bus_input: false,
             count: 8,
@@ -329,6 +372,8 @@ impl Kind {
                 Kind::SrFlipFlop,
                 Kind::Register,
                 Kind::Counter,
+                Kind::ShiftRegister,
+                Kind::Random,
                 Kind::Ram,
                 Kind::Rom,
             ],
@@ -341,6 +386,9 @@ impl Kind {
                 Kind::Led,
                 Kind::SevenSegment,
                 Kind::HexDigit,
+                Kind::LedMatrix,
+                Kind::Keyboard,
+                Kind::Tty,
             ],
         ),
         ("Base", &[Kind::Text]),
@@ -402,6 +450,11 @@ impl Kind {
             Kind::DipSwitch => ("#I/O", "DipSwitch"),
             Kind::SevenSegment => ("#I/O", "7-Segment Display"),
             Kind::HexDigit => ("#I/O", "Hex Digit Display"),
+            Kind::ShiftRegister => ("#Memory", "Shift Register"),
+            Kind::Random => ("#Memory", "Random"),
+            Kind::Keyboard => ("#I/O", "Keyboard"),
+            Kind::Tty => ("#I/O", "TTY"),
+            Kind::LedMatrix => ("#I/O", "DotMatrix"),
             Kind::Foreign => ("", ""),
         }
     }
@@ -453,6 +506,11 @@ impl Kind {
         Kind::DipSwitch,
         Kind::SevenSegment,
         Kind::HexDigit,
+        Kind::ShiftRegister,
+        Kind::Random,
+        Kind::Keyboard,
+        Kind::Tty,
+        Kind::LedMatrix,
     ];
 
     pub fn from_logisim(lib: &str, name: &str) -> Option<Kind> {
@@ -472,6 +530,8 @@ impl Kind {
             Kind::BitSelector => "Bit Selector",
             Kind::DipSwitch => "DIP Switch",
             Kind::SevenSegment => "7-Segment Display",
+            Kind::Random => "Random Generator",
+            Kind::LedMatrix => "LED Matrix",
             k => k.logisim_id().1,
         }
     }
@@ -514,6 +574,11 @@ impl Kind {
             Kind::ControlledInverter => a.size = 30,
             Kind::DipSwitch => a.facing = Dir::North,
             Kind::Text => a.text = "Text".into(),
+            Kind::Random => a.width = 8,
+            Kind::LedMatrix => {
+                a.cols = 5;
+                a.rows = 7;
+            }
             _ => {}
         }
         if matches!(self, Kind::Multiplier | Kind::Divider) {
@@ -546,7 +611,15 @@ impl Kind {
     /// Whether the component has a classic / Logisim-Evolution `appearance` attribute.
     pub fn has_appearance(self) -> bool {
         self.is_flip_flop()
-            || matches!(self, Kind::Register | Kind::Counter | Kind::Rom | Kind::Ram)
+            || matches!(
+                self,
+                Kind::Register
+                    | Kind::Counter
+                    | Kind::Rom
+                    | Kind::Ram
+                    | Kind::ShiftRegister
+                    | Kind::Random
+            )
     }
 
     /// Whether this kind exposes a `facing` attribute.
@@ -560,6 +633,11 @@ impl Kind {
                 | Kind::Counter
                 | Kind::Rom
                 | Kind::Ram
+                | Kind::ShiftRegister
+                | Kind::Random
+                | Kind::Keyboard
+                | Kind::Tty
+                | Kind::LedMatrix
         ) && !self.is_flip_flop()
             && !self.is_arith_box()
     }
@@ -579,6 +657,9 @@ impl Kind {
                 | Kind::DipSwitch
                 | Kind::SevenSegment
                 | Kind::HexDigit
+                | Kind::Keyboard
+                | Kind::Tty
+                | Kind::LedMatrix
         ) && !self.is_flip_flop()
     }
 }
@@ -635,10 +716,102 @@ pub fn counter_symbol_width(width: u8) -> i32 {
     150 + ((width as i32 - 8) / 5) * 10
 }
 
-/// Height of a RAM's control block (byte-enable mode, the only one supported).
-fn ram_control_height(a: &Attrs) -> i32 {
-    60 + 20 + if a.level { 0 } else { 10 }
+/// Port layout of a ROM or RAM (Logisim's `RamAppearance`). Port order:
+/// address, data out…, data in…, OE, WE, clock, line enables…, byte enables…, clear.
+#[derive(Clone, Copy, Debug)]
+pub struct MemLayout {
+    pub n_dout: usize,
+    pub n_din: usize,
+    pub has_oe: bool,
+    pub has_we: bool,
+    pub has_clk: bool,
+    pub n_le: usize,
+    pub n_be: usize,
+    pub has_clr: bool,
+    pub separate: bool,
+    pub line_mode: bool,
+    pub sync: bool,
+    pub control_height: i32,
 }
+
+impl MemLayout {
+    pub fn of(kind: Kind, a: &Attrs) -> MemLayout {
+        let ram = kind == Kind::Ram;
+        let line_mode = ram && a.line_enables;
+        let lines = a.line.max(1) as usize;
+        let separate = ram && a.bus != RamBus::Bidir;
+        let sync = ram && !a.level;
+        let n_dout = if !ram || line_mode { lines } else { 1 };
+        let n_din = if separate { n_dout } else { 0 };
+        let has_oe = ram && (!separate || !line_mode);
+        let has_we = ram;
+        let has_clk = ram && (sync || line_mode);
+        let n_le = if line_mode && lines > 1 { lines } else { 0 };
+        let n_be = if ram && !line_mode && a.byte_enables && sync && a.width >= 9 {
+            (a.width as usize).div_ceil(8)
+        } else {
+            0
+        };
+        let control_height = if line_mode {
+            60 + if a.classic { 0 } else { 30 } + n_le as i32 * 10
+        } else if ram {
+            60 + 20 + if sync { 10 } else { 0 } + n_be as i32 * 10
+        } else {
+            60
+        };
+        MemLayout {
+            n_dout,
+            n_din,
+            has_oe,
+            has_we,
+            has_clk,
+            n_le,
+            n_be,
+            has_clr: ram && a.clear_pin,
+            separate,
+            line_mode,
+            sync,
+            control_height,
+        }
+    }
+    pub fn dout(&self, i: usize) -> usize {
+        1 + i
+    }
+    /// Data-in port `i` (the data port itself on a bidirectional bus).
+    pub fn din(&self, i: usize) -> usize {
+        if self.n_din > 0 {
+            1 + self.n_dout + i
+        } else {
+            1 + i
+        }
+    }
+    fn after_data(&self) -> usize {
+        1 + self.n_dout + self.n_din
+    }
+    pub fn oe(&self) -> Option<usize> {
+        self.has_oe.then(|| self.after_data())
+    }
+    pub fn we(&self) -> Option<usize> {
+        self.has_we
+            .then(|| self.after_data() + self.has_oe as usize)
+    }
+    pub fn clk(&self) -> Option<usize> {
+        self.has_clk
+            .then(|| self.after_data() + self.has_oe as usize + self.has_we as usize)
+    }
+    pub fn le(&self, i: usize) -> usize {
+        self.after_data() + self.has_oe as usize + self.has_we as usize + self.has_clk as usize + i
+    }
+    pub fn be(&self, i: usize) -> usize {
+        self.le(self.n_le) + i
+    }
+    pub fn clr(&self) -> Option<usize> {
+        self.has_clr.then(|| self.be(self.n_be))
+    }
+}
+
+/// Character cell width of Logisim's TTY font (monospaced 11 pt).
+pub const TTY_COL_WIDTH: i32 = 7;
 
 fn port(off: Pt, dir: PortDir, width: u8, name: impl Into<String>) -> PortSpec {
     PortSpec {
@@ -1114,33 +1287,199 @@ impl Component {
                     })
                     .collect()
             }
-            Kind::Rom => {
-                let y = 60 + if !a.classic && w == 1 { 10 } else { 0 };
-                vec![
-                    port(Pt::new(0, 10), PortDir::In, a.addr_width, "A"),
-                    port(Pt::new(240, y), PortDir::Out, w, "D"),
-                ]
-            }
-            Kind::Ram => {
-                let ch = ram_control_height(a);
-                let y = ch + if !a.classic && w == 1 { 10 } else { 0 };
+            Kind::Rom | Kind::Ram => {
+                let m = MemLayout::of(self.kind, a);
+                let y0 = m.control_height + if !a.classic && w == 1 { 10 } else { 0 };
                 let width = self.offset_bounds().w;
+                let short = m.line_mode && a.classic;
                 let mut v = vec![port(Pt::new(0, 10), PortDir::In, a.addr_width, "A")];
-                if a.bus == RamBus::Bidir {
-                    v.push(port(Pt::new(width, y), PortDir::InOut, w, "D"));
-                } else {
-                    v.push(port(Pt::new(width, y), PortDir::Out, w, "Dout"));
-                    v.push(port(Pt::new(0, y), PortDir::In, w, "Din"));
+                let multi = m.n_dout > 1;
+                let dname = |base: &str, i: usize| {
+                    if multi {
+                        format!("{base}{i}")
+                    } else {
+                        base.to_string()
+                    }
+                };
+                for i in 0..m.n_dout {
+                    let dir = if !m.separate && self.kind == Kind::Ram {
+                        PortDir::InOut
+                    } else {
+                        PortDir::Out
+                    };
+                    let name = if self.kind == Kind::Rom || !m.separate {
+                        dname("D", i)
+                    } else {
+                        dname("Dout", i)
+                    };
+                    v.push(port(Pt::new(width, y0 + 10 * i as i32), dir, w, name));
                 }
-                v.push(port(Pt::new(0, 60), PortDir::In, 1, "oe"));
-                v.push(port(Pt::new(0, 50), PortDir::In, 1, "we"));
-                if !a.level {
-                    v.push(port(Pt::new(0, 70), PortDir::In, 1, "clk"));
+                for i in 0..m.n_din {
+                    v.push(port(
+                        Pt::new(0, y0 + 10 * i as i32),
+                        PortDir::In,
+                        w,
+                        dname("Din", i),
+                    ));
                 }
-                if a.clear_pin {
+                if m.has_oe {
+                    v.push(port(
+                        Pt::new(0, if short { 20 } else { 60 }),
+                        PortDir::In,
+                        1,
+                        "oe",
+                    ));
+                }
+                if m.has_we {
+                    v.push(port(
+                        Pt::new(0, if short { 30 } else { 50 }),
+                        PortDir::In,
+                        1,
+                        "we",
+                    ));
+                }
+                let base = if short { 40 } else { 70 };
+                if m.has_clk {
+                    let y = base + 10 * (m.n_le + m.n_be) as i32;
+                    v.push(port(Pt::new(0, y), PortDir::In, 1, "clk"));
+                }
+                for i in 0..m.n_le {
+                    v.push(port(
+                        Pt::new(0, base + 10 * i as i32),
+                        PortDir::In,
+                        1,
+                        format!("le{i}"),
+                    ));
+                }
+                for i in 0..m.n_be {
+                    let y = 70 + 10 * (m.n_be - i - 1) as i32;
+                    v.push(port(Pt::new(0, y), PortDir::In, 1, format!("be{i}")));
+                }
+                if m.has_clr {
                     v.push(port(Pt::new(40, 0), PortDir::In, 1, "clr"));
                 }
                 v
+            }
+            Kind::ShiftRegister => {
+                let len = a.length.max(1) as i32;
+                let mut v = vec![];
+                if a.classic {
+                    let bw = self.offset_bounds().w;
+                    v.push(port(Pt::new(0, 0), PortDir::In, w, "in"));
+                    v.push(port(Pt::new(0, -10), PortDir::In, 1, "sh"));
+                    v.push(port(Pt::new(0, 10), PortDir::In, 1, "clk"));
+                    v.push(port(Pt::new(10, 20), PortDir::In, 1, "clr"));
+                    v.push(port(Pt::new(bw, 0), PortDir::Out, w, "out"));
+                    if a.parallel {
+                        v.push(port(Pt::new(10, -20), PortDir::In, 1, "ld"));
+                        for i in 0..len {
+                            v.push(port(
+                                Pt::new(20 + 10 * i, -20),
+                                PortDir::In,
+                                w,
+                                format!("d{i}"),
+                            ));
+                            v.push(port(
+                                Pt::new(20 + 10 * i, 20),
+                                PortDir::Out,
+                                w,
+                                format!("q{i}"),
+                            ));
+                        }
+                    }
+                } else {
+                    v.push(port(Pt::new(0, 80), PortDir::In, w, "in"));
+                    v.push(port(Pt::new(0, 40), PortDir::In, 1, "sh"));
+                    v.push(port(Pt::new(0, 50), PortDir::In, 1, "clk"));
+                    v.push(port(Pt::new(0, 20), PortDir::In, 1, "clr"));
+                    v.push(port(Pt::new(120, 70 + len * 20), PortDir::Out, w, "out"));
+                    if a.parallel {
+                        v.push(port(Pt::new(0, 30), PortDir::In, 1, "ld"));
+                        for i in 0..len {
+                            v.push(port(
+                                Pt::new(0, 90 + i * 20),
+                                PortDir::In,
+                                w,
+                                format!("d{i}"),
+                            ));
+                            if i < len - 1 {
+                                v.push(port(
+                                    Pt::new(120, 90 + i * 20),
+                                    PortDir::Out,
+                                    w,
+                                    format!("q{i}"),
+                                ));
+                            }
+                        }
+                    }
+                }
+                v
+            }
+            Kind::Random => {
+                let pts: [(i32, i32); 4] = if a.classic {
+                    [(40, 20), (10, 40), (0, 30), (30, 40)]
+                } else {
+                    [(80, 80), (0, 50), (0, 40), (0, 30)]
+                };
+                vec![
+                    port(Pt::new(pts[0].0, pts[0].1), PortDir::Out, w, "out"),
+                    port(Pt::new(pts[1].0, pts[1].1), PortDir::In, 1, "clk"),
+                    port(Pt::new(pts[2].0, pts[2].1), PortDir::In, 1, "next"),
+                    port(Pt::new(pts[3].0, pts[3].1), PortDir::In, 1, "rst"),
+                ]
+            }
+            Kind::Keyboard => vec![
+                port(Pt::new(20, 10), PortDir::In, 1, "clr"),
+                port(Pt::new(0, 0), PortDir::In, 1, "clk"),
+                port(Pt::new(10, 10), PortDir::In, 1, "read"),
+                port(Pt::new(130, 10), PortDir::Out, 1, "avail"),
+                port(Pt::new(140, 10), PortDir::Out, 7, "data"),
+            ],
+            Kind::Tty => vec![
+                port(Pt::new(20, 10), PortDir::In, 1, "clr"),
+                port(Pt::new(0, 0), PortDir::In, 1, "clk"),
+                port(Pt::new(10, 10), PortDir::In, 1, "write"),
+                port(Pt::new(0, -10), PortDir::In, 7, "data"),
+            ],
+            Kind::LedMatrix => {
+                let (rows, cols) = (a.rows.max(1) as i32, a.cols.max(1) as i32);
+                let bl = a.select_bl;
+                match a.matrix_input {
+                    1 => (0..rows)
+                        .map(|i| {
+                            port(
+                                Pt::new(if bl { 0 } else { cols * 10 }, 10 * i),
+                                PortDir::In,
+                                cols as u8,
+                                format!("row{i}"),
+                            )
+                        })
+                        .collect(),
+                    2 => {
+                        if rows <= 1 {
+                            vec![
+                                port(Pt::new(0, 0), PortDir::In, cols as u8, "cols"),
+                                port(Pt::new(10 * cols, 0), PortDir::In, rows as u8, "rows"),
+                            ]
+                        } else {
+                            let dx = if bl { 0 } else { cols * 10 };
+                            vec![
+                                port(Pt::new(dx, 0), PortDir::In, cols as u8, "cols"),
+                                port(Pt::new(dx, 10), PortDir::In, rows as u8, "rows"),
+                            ]
+                        }
+                    }
+                    _ => (0..cols)
+                        .map(|i| {
+                            port(
+                                Pt::new(10 * i, if bl { 0 } else { -10 * rows }),
+                                PortDir::In,
+                                rows as u8,
+                                format!("col{i}"),
+                            )
+                        })
+                        .collect(),
+                }
             }
             Kind::Subcircuit => match &a.sub {
                 Some(shape) => shape
@@ -1455,21 +1794,56 @@ impl Component {
                 return if a.classic {
                     Rect::new(0, 0, 240, 140)
                 } else {
-                    Rect::new(0, 0, 240, 60 + 20 * (a.width as i32).min(8))
+                    Rect::new(0, 0, 240, 60 + 20 * a.width as i32)
                 };
             }
             Kind::Ram => {
-                let ch = ram_control_height(a);
+                let m = MemLayout::of(self.kind, a);
+                let le_len = (m.n_le as i32 + 1) * 10;
                 return if a.classic {
-                    Rect::new(0, 0, 240, ch + 64)
+                    Rect::new(0, 0, 240, m.control_height + le_len.max(64))
                 } else {
-                    let xoff = if a.bus == RamBus::Bidir { 50 } else { 40 };
+                    let xoff = if m.separate { 40 } else { 50 };
                     Rect::new(
                         0,
                         0,
                         200 + xoff,
-                        ch + (a.width as i32 * 20).min(160).max(10),
+                        m.control_height + (a.width as i32 * 20).max(le_len),
                     )
+                };
+            }
+            Kind::ShiftRegister => {
+                let len = a.length.max(1) as i32;
+                return if a.classic {
+                    if a.parallel {
+                        Rect::new(0, -20, 20 + 10 * len, 40)
+                    } else {
+                        Rect::new(0, -20, 30, 40)
+                    }
+                } else {
+                    Rect::new(0, 0, 120, 80 + 20 * len)
+                };
+            }
+            Kind::Random => {
+                return if a.classic {
+                    Rect::new(0, 0, 40, 40)
+                } else {
+                    Rect::new(0, 0, 80, 90)
+                };
+            }
+            Kind::Keyboard => return Rect::new(0, -15, 145, 25),
+            Kind::Tty => {
+                let wd = (12 + a.cols.max(1) as i32 * TTY_COL_WIDTH).max(30);
+                let ht = (12 + a.rows.max(1) as i32 * 15).max(30);
+                return Rect::new(0, 10 - ht, wd, ht);
+            }
+            Kind::LedMatrix => {
+                let (rows, cols) = (a.rows.max(1) as i32, a.cols.max(1) as i32);
+                return match a.matrix_input {
+                    1 => Rect::new(0, -5, 10 * cols, 10 * rows),
+                    2 if rows == 1 => Rect::new(0, -5, 10 * cols, 10 * rows),
+                    2 => Rect::new(0, -5 * rows + 5, 10 * cols, 10 * rows),
+                    _ => Rect::new(-5, -10 * rows, 10 * cols, 10 * rows),
                 };
             }
             Kind::Subcircuit => {
@@ -1541,6 +1915,20 @@ impl Component {
         a.addr_width = a.addr_width.clamp(2, 24);
         a.group = a.group.clamp(1, a.width.max(1));
         a.count = a.count.clamp(1, 32);
+        a.length = a.length.clamp(1, 64);
+        a.buflen = a.buflen.clamp(1, 256);
+        if !matches!(a.line, 1 | 2 | 4 | 8) {
+            a.line = 1;
+        }
+        if self.kind == Kind::Tty {
+            a.rows = a.rows.clamp(1, 48);
+            a.cols = a.cols.clamp(1, 120);
+        }
+        if self.kind == Kind::LedMatrix {
+            a.rows = a.rows.clamp(1, 64);
+            a.cols = a.cols.clamp(1, 64);
+            a.matrix_input = a.matrix_input.min(2);
+        }
         if self.kind == Kind::PriorityEncoder {
             a.select = a.select.clamp(1, 5);
         }

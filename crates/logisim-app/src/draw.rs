@@ -107,6 +107,10 @@ pub struct CompView<'a> {
     pub ports: Vec<Option<Value>>,
     pub state: Option<&'a CompState>,
     pub connected: Vec<bool>,
+    /// Simulator clock tick (LED matrix persistence).
+    pub tick: u64,
+    /// The keyboard has the typing focus.
+    pub focused: bool,
 }
 
 /// Rotate a local east-facing float offset.
@@ -985,6 +989,8 @@ pub fn icon(p: &egui::Painter, rect: Rect, kind: Kind, pal: Palette) {
         ports: vec![],
         state: None,
         connected: vec![true; 64],
+        tick: 0,
+        focused: false,
     };
     component(p, xf, &comp, &view, pal, 1.0);
 }
@@ -1479,6 +1485,182 @@ fn draw_more(
                 },
                 a.dp,
             );
+        }
+        Kind::ShiftRegister => {
+            ff_box(cx, comp, ports, view, pal, body, &[]);
+            let len = a.length.max(1) as usize;
+            cx.text(
+                Pos2::new(rr_body.center().x, rr_body.top() + xf.s(7.0)),
+                &format!("SRG{len}"),
+                if a.classic { 6.0 } else { 8.0 },
+                Align2::CENTER_CENTER,
+            );
+            if let Some(CompState::ShiftReg { vals, pos, .. }) = view.state {
+                let n = vals.len();
+                // stage i (0 = next to the input) is the (len-1-i)-th from the output end
+                let stage = |i: usize| vals[(*pos + n - 1 - i) % n];
+                if a.classic {
+                    if a.width <= 4 && xf.zoom >= 0.8 {
+                        for i in 0..n {
+                            let at = cx.abs(20.0 + 10.0 * i as f32, 0.0);
+                            cx.mono(at, &stage(i).to_hex_string(), 7.0, pal.text);
+                        }
+                    }
+                } else {
+                    for i in 0..n {
+                        let y = 80.0 + 20.0 * i as f32 + if i == 0 { 0.0 } else { 0.0 };
+                        let at = cx.abs(70.0, y + 10.0);
+                        cx.mono(
+                            at,
+                            &stage(i).to_hex_string(),
+                            9.0,
+                            pal.value(Some(stage(i))),
+                        );
+                    }
+                }
+            }
+        }
+        Kind::Random => {
+            ff_box(cx, comp, ports, view, pal, body, &[]);
+            cx.text(
+                Pos2::new(rr_body.center().x, rr_body.top() + xf.s(7.0)),
+                "RNG",
+                7.0,
+                Align2::CENTER_CENTER,
+            );
+            if let Some(v) = pv(0) {
+                cx.mono(rr_body.center(), &v.to_hex_string(), 9.0, pal.text);
+            }
+        }
+        Kind::Keyboard => {
+            p.rect(
+                rr_body,
+                xf.s(3.0),
+                cx.c(pal.body),
+                cx.stroke(),
+                egui::StrokeKind::Inside,
+            );
+            if view.focused {
+                p.rect_stroke(
+                    rr_body.expand(xf.s(2.0)),
+                    xf.s(4.0),
+                    Stroke::new(2.0_f32, cx.c(pal.select)),
+                    egui::StrokeKind::Outside,
+                );
+            }
+            let text: String = match view.state {
+                Some(CompState::Keyboard { buf, .. }) => buf
+                    .iter()
+                    .map(|&b| match b {
+                        b'\n' => '¶',
+                        8 => '‹',
+                        c if c < 0x20 => '·',
+                        c => c as char,
+                    })
+                    .collect(),
+                _ => String::new(),
+            };
+            let shown = if text.is_empty() {
+                if view.focused {
+                    "type here…".to_string()
+                } else {
+                    String::new()
+                }
+            } else {
+                // as much of the start of the buffer as fits
+                let fit = ((rr_body.width() - xf.s(16.0)) / xf.s(7.0)).max(1.0) as usize;
+                text.chars().take(fit).collect()
+            };
+            if xf.zoom * 10.0 >= 4.0 {
+                p.text(
+                    Pos2::new(rr_body.left() + xf.s(6.0), rr_body.center().y),
+                    Align2::LEFT_CENTER,
+                    shown,
+                    FontId::monospace(xf.s(10.0)),
+                    cx.c(if text.is_empty() {
+                        pal.ink.gamma_multiply(0.4)
+                    } else {
+                        pal.text
+                    }),
+                );
+            }
+            stubs(cx, comp, ports, view, pal);
+        }
+        Kind::Tty => {
+            p.rect(
+                rr_body,
+                xf.s(5.0),
+                cx.c(Color32::from_rgb(0x10, 0x16, 0x12)),
+                cx.stroke(),
+                egui::StrokeKind::Inside,
+            );
+            let rows = a.rows.max(1) as usize;
+            let (lines, (crow, ccol)) = match view.state {
+                Some(st) => st.tty_lines(rows),
+                None => (vec![String::new(); rows], (0, 0)),
+            };
+            let green = Color32::from_rgb(0x6c, 0xf0, 0x8c);
+            let size = xf.s(11.0);
+            if size >= 4.0 {
+                let x0 = rr_body.left() + xf.s(6.0);
+                for (r, line) in lines.iter().enumerate() {
+                    let y = rr_body.top() + xf.s(6.0 + 15.0 * r as f32 + 7.5);
+                    p.text(
+                        Pos2::new(x0, y),
+                        Align2::LEFT_CENTER,
+                        line,
+                        FontId::monospace(size),
+                        cx.c(green),
+                    );
+                }
+                // cursor
+                let cx0 = x0 + xf.s(7.0 * ccol as f32);
+                let cy = rr_body.top() + xf.s(6.0 + 15.0 * crow as f32);
+                p.rect_filled(
+                    Rect::from_min_size(
+                        Pos2::new(cx0, cy + xf.s(2.0)),
+                        Vec2::new(xf.s(6.0), xf.s(11.0)),
+                    ),
+                    0.0,
+                    cx.c(green.gamma_multiply(0.5)),
+                );
+            }
+            stubs(cx, comp, ports, view, pal);
+        }
+        Kind::LedMatrix => {
+            let (rows, cols) = (a.rows.max(1) as usize, a.cols.max(1) as usize);
+            p.rect_filled(rr_body, xf.s(1.0), cx.c(Color32::from_gray(0x18)));
+            for r in 0..rows {
+                for c in 0..cols {
+                    let bit = view
+                        .state
+                        .map(|st| st.matrix_cell(r * cols + c, view.tick))
+                        .unwrap_or(Bit::Z);
+                    let col = match bit {
+                        Bit::One => Color32::from_rgb(0x3d, 0xf0, 0x5a),
+                        Bit::Zero => Color32::from_gray(0x50),
+                        Bit::X => Color32::from_rgb(0xd0, 0x40, 0x40),
+                        Bit::Z => Color32::from_gray(0x38),
+                    };
+                    let cell = Rect::from_min_size(
+                        rr_body.min + Vec2::new(xf.s(10.0 * c as f32), xf.s(10.0 * r as f32)),
+                        Vec2::splat(xf.s(10.0)),
+                    );
+                    match a.dot_shape {
+                        0 => {
+                            p.circle_filled(cell.center(), xf.s(4.0), cx.c(col));
+                        }
+                        2 => {
+                            p.rect_filled(cell.shrink(xf.s(2.0)), 0.0, cx.c(col));
+                        }
+                        _ => {
+                            p.rect_filled(cell.shrink(xf.s(0.5)), 0.0, cx.c(col));
+                        }
+                    }
+                }
+            }
+            p.rect_stroke(rr_body, xf.s(1.0), cx.stroke(), egui::StrokeKind::Inside);
+            label(cx, comp, rr_body);
         }
         _ => return false,
     }

@@ -90,6 +90,13 @@ fn circuit(rng: &mut Rng) -> Circuit {
     let mut clk = Component::new(Kind::Clock, Pt::new(40, 40));
     clk.attrs.high = 1 + rng.below(2) as u32;
     clk.attrs.low = 1 + rng.below(2) as u32;
+    // SEQ_RISING_ONLY: one plain clock and rising edges only, so a cycle-based
+    // model of the exported Verilog can be compared step by step
+    let rising_only = std::env::var_os("SEQ_RISING_ONLY").is_some();
+    if rising_only {
+        clk.attrs.high = 1;
+        clk.attrs.low = 1;
+    }
     b.c.components.push(clk);
     b.tunnel(Pt::new(40, 40), "clk", 1);
 
@@ -103,12 +110,16 @@ fn circuit(rng: &mut Rng) -> Circuit {
             Kind::JkFlipFlop,
             Kind::SrFlipFlop,
             Kind::Ram,
+            Kind::ShiftRegister,
+            Kind::Random,
+            Kind::Ram,
+            Kind::ShiftRegister,
         ]);
         let at = b.loc();
         let mut k = Component::new(kind, at);
         let a = &mut k.attrs;
         a.classic = rng.chance(50);
-        a.falling = rng.chance(30);
+        a.falling = rng.chance(30) && !rising_only;
         a.width = rng.pick(&[1u8, 2, 3, 4]);
         match kind {
             Kind::Counter => {
@@ -121,6 +132,36 @@ fn circuit(rng: &mut Rng) -> Circuit {
                 a.async_read = false;
                 a.read_after_write = rng.chance(50);
                 a.bus = RamBus::Separate;
+                match rng.below(3) {
+                    0 => {
+                        // line enables with a multi-word line
+                        a.line_enables = true;
+                        a.line = rng.pick(&[1u8, 2, 4]);
+                        a.misaligned = rng.chance(50);
+                        a.bus = if rng.chance(50) {
+                            RamBus::Separate
+                        } else {
+                            RamBus::Bidir
+                        };
+                    }
+                    1 => {
+                        a.byte_enables = true;
+                        a.width = rng.pick(&[9u8, 12, 16]);
+                    }
+                    _ => {}
+                }
+            }
+            Kind::ShiftRegister => {
+                a.length = 1 + rng.below(6) as u8;
+                a.parallel = rng.chance(60);
+            }
+            Kind::Random => {
+                a.width = rng.pick(&[3u8, 8, 16, 40]);
+                a.seed = if rng.chance(20) {
+                    -(1 + rng.below(9999) as i64)
+                } else {
+                    1 + rng.below(99999) as i64
+                };
             }
             _ => {}
         }

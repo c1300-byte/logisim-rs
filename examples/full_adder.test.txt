@@ -1,0 +1,12 @@
+# Test vector for full_adder.circ
+#   Editor: Project > Test vector…   Command line: logisim-cli test examples/full_adder.circ examples/full_adder.test.txt
+# Input pins (a, b, cin) are driven; the other columns are checked.
+a b cin sum cout
+0 0 0   0   0
+0 0 1   1   0
+0 1 0   1   0
+0 1 1   0   1
+1 0 0   1   0
+1 0 1   0   1
+1 1 0   0   1
+1 1 1   1   1

@@ -31,7 +31,7 @@ for f in files:
     le = subprocess.run(["java", "-Djava.awt.headless=true", "-jar", jar, "-tty", "table", f], capture_output=True, text=True, timeout=300).stdout.splitlines()
     # Logisim prints no header here; columns are the non-halt outputs in canonical order,
     # which is also the order logisim-cli uses.
-    le_rows = dedupe([tuple(canon(v) for v in l.split()) for l in le if l.strip()])
+    le_rows = dedupe([tuple(canon(v.replace(" ", "")) for v in l.split("\t")) for l in le if l.strip()])
     if rs_rows != le_rows:
         fails += 1
         n = next((i for i, (a, b) in enumerate(zip(rs_rows, le_rows)) if a != b), min(len(rs_rows), len(le_rows)))

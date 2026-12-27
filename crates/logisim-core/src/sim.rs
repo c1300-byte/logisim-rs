@@ -7,6 +7,7 @@
 use std::collections::HashMap;
 
 use crate::circuit::{Circuit, Project};
+use crate::component::MemLayout;
 use crate::component::{Kind, PortDir, RamBus};
 use crate::design::{Design, NO_COMP};
 use crate::geom::Pt;
@@ -22,12 +23,115 @@ pub enum CompState {
     None,
     Pin(Value),
     Clock(bool),
-    FlipFlop { q: Bit, last_clk: Bit },
-    Register { q: Value, last_clk: Bit },
-    Counter { q: Value, last_clk: Bit },
-    Ram { mem: MemImage, last_clk: Bit },
+    FlipFlop {
+        q: Bit,
+        last_clk: Bit,
+    },
+    Register {
+        q: Value,
+        last_clk: Bit,
+    },
+    Counter {
+        q: Value,
+        last_clk: Bit,
+    },
+    Ram {
+        mem: MemImage,
+        last_clk: Bit,
+    },
     Button(bool),
     Dip(u64),
+    /// Ring buffer of stages: the oldest value (the output) is at `pos`.
+    ShiftReg {
+        vals: Vec<Value>,
+        pos: usize,
+        last_clk: Bit,
+    },
+    /// Logisim 4.1.0's 48-bit linear congruential generator.
+    Random {
+        cur: u64,
+        value: i32,
+        reset_val: u64,
+        old_reset: Bit,
+        last_clk: Bit,
+    },
+    /// Characters typed but not yet read (7-bit ASCII).
+    Keyboard {
+        buf: Vec<u8>,
+        last_clk: Bit,
+    },
+    /// Finished rows, the number of them in use, and the row being written.
+    Tty {
+        done: Vec<String>,
+        row: usize,
+        cur: String,
+        last_clk: Bit,
+    },
+    /// LED matrix cells (row-major, top row first) and the tick until which a cell
+    /// that went dark keeps glowing.
+    Matrix {
+        grid: Vec<Bit>,
+        persist_to: Vec<i64>,
+    },
+}
+
+impl CompState {
+    /// One cell of an LED matrix as seen at clock tick `tick`, with persistence.
+    pub fn matrix_cell(&self, idx: usize, tick: u64) -> Bit {
+        match self {
+            CompState::Matrix { grid, persist_to } => {
+                let b = grid.get(idx).copied().unwrap_or(Bit::Z);
+                if b == Bit::Zero
+                    && persist_to.get(idx).copied().unwrap_or(i64::MIN) - tick as i64 >= 0
+                {
+                    Bit::One
+                } else {
+                    b
+                }
+            }
+            _ => Bit::Z,
+        }
+    }
+
+    /// Rows of a TTY screen, top to bottom, and the cursor (row, column).
+    pub fn tty_lines(&self, rows: usize) -> (Vec<String>, (usize, usize)) {
+        match self {
+            CompState::Tty { done, row, cur, .. } => {
+                let mut out: Vec<String> = Vec::with_capacity(rows);
+                for i in 0..rows {
+                    if i < *row {
+                        out.push(done[i].clone());
+                    } else if i == *row {
+                        out.push(cur.clone());
+                    } else {
+                        out.push(String::new());
+                    }
+                }
+                (out, (*row, cur.chars().count()))
+            }
+            _ => (vec![String::new(); rows], (0, 0)),
+        }
+    }
+}
+
+const LCG_MULT: u64 = 0x5_DEEC_E66D;
+const LCG_MASK: u64 = (1 << 48) - 1;
+
+/// Seed of a random generator: the attribute, or the time when it is 0.
+fn random_seed(seed: i64, avoid: u64) -> u64 {
+    let s = seed as i32 as i64 as u64;
+    if s != 0 {
+        return s;
+    }
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(1);
+    let mut r = (ms ^ LCG_MULT) & LCG_MASK;
+    if r == avoid {
+        r = (r + LCG_MULT) & LCG_MASK;
+    }
+    r
 }
 
 /// One bit of a component port that drives a net.
@@ -124,7 +228,51 @@ fn fresh_state(kind: Kind, a: &crate::component::Attrs, passive: bool) -> CompSt
         },
         Kind::Button => CompState::Button(false),
         Kind::DipSwitch => CompState::Dip(0),
+        Kind::ShiftRegister => CompState::ShiftReg {
+            vals: vec![Value::zero(a.width); a.length.max(1) as usize],
+            pos: 0,
+            last_clk: Bit::Z,
+        },
+        Kind::Random => {
+            let s = random_seed(a.seed, 0);
+            CompState::Random {
+                cur: s,
+                value: s as i32,
+                reset_val: s,
+                old_reset: Bit::X,
+                last_clk: Bit::Z,
+            }
+        }
+        Kind::Keyboard => CompState::Keyboard {
+            buf: Vec::new(),
+            last_clk: Bit::X,
+        },
+        Kind::Tty => CompState::Tty {
+            done: vec![String::new(); (a.rows.max(1) - 1) as usize],
+            row: 0,
+            cur: String::new(),
+            last_clk: Bit::X,
+        },
+        Kind::LedMatrix => {
+            let n = a.rows.max(1) as usize * a.cols.max(1) as usize;
+            CompState::Matrix {
+                grid: vec![Bit::Z; n],
+                persist_to: vec![-1; n],
+            }
+        }
         _ => CompState::None,
+    }
+}
+
+/// Size of a state, to tell whether it still fits an edited component.
+fn shape_of(s: &CompState) -> (usize, u8) {
+    match s {
+        CompState::ShiftReg { vals, .. } => {
+            (vals.len(), vals.first().map(|v| v.width).unwrap_or(0))
+        }
+        CompState::Tty { done, .. } => (done.len(), 0),
+        CompState::Matrix { grid, .. } => (grid.len(), 0),
+        _ => (0, 0),
     }
 }
 
@@ -329,10 +477,23 @@ impl Simulator {
                         s @ (CompState::Clock(_)
                         | CompState::FlipFlop { .. }
                         | CompState::Ram { .. }
-                        | CompState::Dip(_)),
+                        | CompState::Dip(_)
+                        | CompState::Random { .. }
+                        | CompState::Keyboard { .. }),
                     ),
                     f,
                 ) if std::mem::discriminant(&s) == std::mem::discriminant(f) => s,
+                (Some(s @ CompState::ShiftReg { .. }), f @ CompState::ShiftReg { .. })
+                    if shape_of(&s) == shape_of(f) =>
+                {
+                    s
+                }
+                (Some(s @ CompState::Tty { .. }), f @ CompState::Tty { .. })
+                | (Some(s @ CompState::Matrix { .. }), f @ CompState::Matrix { .. })
+                    if shape_of(&s) == shape_of(f) =>
+                {
+                    s
+                }
                 _ => fresh,
             };
             sidx.push(state.len() as u32);
@@ -528,6 +689,24 @@ impl Simulator {
     }
     pub fn set_pin(&mut self, comp: usize, v: Value) {
         self.set_pin_in(0, comp, v)
+    }
+
+    /// Set several top-level input pins at once, then propagate once.
+    pub fn set_pins(&mut self, pins: &[(usize, Value)]) {
+        for &(comp, v) in pins {
+            let Some(f) = self.flat(0, comp) else {
+                continue;
+            };
+            let w = self.design.comps[f].attrs.width;
+            if let Some(CompState::Pin(cur)) = self.state_mut(f) {
+                let nv = v.resize(w).buffered_or_zero();
+                if *cur != nv {
+                    *cur = nv;
+                    self.mark_dirty(f as u32);
+                }
+            }
+        }
+        self.propagate();
     }
 
     pub fn set_button(&mut self, inst: u32, comp: usize, pressed: bool) {
@@ -1389,42 +1568,234 @@ impl Simulator {
             }
             Kind::Rom => {
                 let addr = self.input(c, 0);
-                let out = if addr.has_error() {
-                    Value::error(w)
-                } else {
-                    match addr.to_u64() {
-                        Some(ad) => Value::from_u64(w, a.contents.get(ad)),
-                        None => Value::floating(w),
-                    }
-                };
-                self.output(c, 1, out);
+                let lines = a.line.max(1) as u64;
+                for i in 0..lines {
+                    let out = if addr.has_error() {
+                        Value::error(w)
+                    } else {
+                        match addr.to_u64() {
+                            Some(ad) if ad % lines != 0 && !a.misaligned => Value::error(w),
+                            Some(ad) => Value::from_u64(w, a.contents.get(ad + i)),
+                            None => Value::floating(w),
+                        }
+                    };
+                    self.output(c, 1 + i as usize, out);
+                }
             }
             Kind::Ram => self.eval_ram(c, &a),
+            Kind::ShiftRegister => self.eval_shift_register(c, &a),
+            Kind::Random => {
+                let clk = self.bit_in(c, 1);
+                let next = self.bit_in(c, 2);
+                let rst = self.bit_in(c, 3);
+                let CompState::Random {
+                    cur,
+                    value,
+                    reset_val,
+                    old_reset,
+                    last_clk,
+                } = &mut self.state[self.sidx[c] as usize]
+                else {
+                    return;
+                };
+                let edge = Self::trigger(last_clk, clk, a.falling, false);
+                if *old_reset == Bit::Zero && rst == Bit::One {
+                    *reset_val = random_seed(a.seed, *reset_val);
+                }
+                *old_reset = rst;
+                if rst == Bit::One {
+                    *cur = *reset_val;
+                    *value = *reset_val as i32;
+                } else if edge && next != Bit::Zero {
+                    let v = cur.wrapping_mul(LCG_MULT).wrapping_add(0xB) & LCG_MASK;
+                    *cur = v;
+                    *value = (v >> 12) as i32;
+                }
+                // an int widened to long: sign-extended above bit 31
+                let out = Value::from_u64(w, *value as i64 as u64);
+                self.output(c, 0, out);
+            }
+            Kind::Keyboard => {
+                let clr = self.bit_in(c, 0);
+                let clk = self.bit_in(c, 1);
+                let read = self.bit_in(c, 2);
+                let CompState::Keyboard { buf, last_clk } = &mut self.state[self.sidx[c] as usize]
+                else {
+                    return;
+                };
+                let edge = Self::trigger(last_clk, clk, a.falling, false);
+                if clr == Bit::One {
+                    buf.clear();
+                } else if read != Bit::Zero && edge && !buf.is_empty() {
+                    buf.remove(0);
+                }
+                let ch = buf.first().copied().unwrap_or(0);
+                self.output(c, 4, Value::from_u64(7, (ch & 0x7f) as u64));
+                self.output(c, 3, Value::from_bit(Bit::from_bool(ch != 0)));
+            }
+            Kind::Tty => {
+                let clr = self.bit_in(c, 0);
+                let clk = self.bit_in(c, 1);
+                let write = self.bit_in(c, 2);
+                let data = self.input(c, 3);
+                let cols = a.cols.max(1) as usize;
+                let CompState::Tty {
+                    done,
+                    row,
+                    cur,
+                    last_clk,
+                } = &mut self.state[self.sidx[c] as usize]
+                else {
+                    return;
+                };
+                let edge = Self::trigger(last_clk, clk, a.falling, false);
+                if clr == Bit::One {
+                    done.iter_mut().for_each(|r| r.clear());
+                    cur.clear();
+                    *row = 0;
+                } else if write != Bit::Zero && edge {
+                    let ch = if data.is_fully_defined() {
+                        (data.val & 0x7f) as u8
+                    } else {
+                        b'?'
+                    };
+                    tty_add(done, row, cur, ch, cols);
+                }
+            }
+            Kind::LedMatrix => {
+                let (rows, cols) = (a.rows.max(1) as usize, a.cols.max(1) as usize);
+                let persist = self.ticks as i64 + a.persist as i64;
+                let inputs: Vec<Value> = match a.matrix_input {
+                    1 => (0..rows).map(|i| self.input(c, i)).collect(),
+                    2 => vec![self.input(c, 0), self.input(c, 1)],
+                    _ => (0..cols).map(|i| self.input(c, i)).collect(),
+                };
+                let CompState::Matrix { grid, persist_to } = &mut self.state[self.sidx[c] as usize]
+                else {
+                    return;
+                };
+                let mut set = |idx: usize, val: Bit| {
+                    if grid[idx] == Bit::One {
+                        persist_to[idx] = persist - 1;
+                    }
+                    grid[idx] = val;
+                    if val == Bit::One {
+                        persist_to[idx] = persist;
+                    }
+                };
+                match a.matrix_input {
+                    1 => {
+                        // row i: bit 0 is the rightmost cell
+                        for (i, v) in inputs.iter().enumerate() {
+                            for k in 0..cols {
+                                set((i + 1) * cols - 1 - k, v.bit(k as u8));
+                            }
+                        }
+                    }
+                    2 => {
+                        let (colv, rowv) = (inputs[0], inputs[1]);
+                        let mut loc = 0;
+                        for i in (0..rows).rev() {
+                            let whole = rowv.bit(i as u8);
+                            for j in 0..cols {
+                                let val = match whole {
+                                    Bit::One => colv.bit(j as u8),
+                                    Bit::Zero => Bit::Zero,
+                                    _ => Bit::X,
+                                };
+                                set(loc, val);
+                                loc += 1;
+                            }
+                        }
+                    }
+                    _ => {
+                        // column i: bit 0 is the bottom cell
+                        for (i, v) in inputs.iter().enumerate() {
+                            for k in 0..rows {
+                                set((rows - 1 - k) * cols + i, v.bit(k as u8));
+                            }
+                        }
+                    }
+                }
+            }
             _ => {}
         }
     }
 
+    /// RAM, following Logisim's `Ram.propagate` (clear pin, then line-enable or
+    /// byte-enable behaviour).
     fn eval_ram(&mut self, c: usize, a: &crate::component::Attrs) {
         let w = a.width;
-        let sep = a.bus != RamBus::Bidir;
-        let (i_dout, i_din) = if sep { (1, 2) } else { (1, 1) };
-        let base = if sep { 3 } else { 2 };
-        let (i_oe, i_we) = (base, base + 1);
-        let i_clk = (!a.level).then_some(base + 2);
-        let i_clr = a.clear_pin.then_some(base + 2 + (!a.level) as usize);
+        let m = MemLayout::of(Kind::Ram, a);
+        if let Some(ic) = m.clr() {
+            if self.bit_in(c, ic) == Bit::One {
+                if let CompState::Ram { mem, .. } = &mut self.state[self.sidx[c] as usize] {
+                    *mem = MemImage::default();
+                }
+                for i in 0..m.n_dout {
+                    let v = if m.separate {
+                        Value::zero(w)
+                    } else {
+                        Value::floating(w)
+                    };
+                    self.output(c, m.dout(i), v);
+                }
+                return;
+            }
+        }
         let addr = self.input(c, 0);
-        let din = self.input(c, i_din);
-        let we = self.bit_in(c, i_we);
-        let oe = self.bit_in(c, i_oe);
-        let clk = i_clk.map(|i| self.bit_in(c, i)).unwrap_or(Bit::Z);
-        let clr = i_clr.map(|i| self.bit_in(c, i)).unwrap_or(Bit::Zero);
         let good = addr.to_u64();
+        let clk = m.clk().map(|i| self.bit_in(c, i)).unwrap_or(Bit::Z);
+        let we = m.we().map(|i| self.bit_in(c, i)).unwrap_or(Bit::Zero);
+        let oe = m.oe().map(|i| self.bit_in(c, i)).unwrap_or(Bit::One);
+        if m.line_mode {
+            let lines = m.n_le.max(1);
+            let misaligned = good.is_some_and(|ad| ad % lines as u64 != 0) && !a.misaligned;
+            let din: Vec<Value> = (0..lines).map(|i| self.input(c, m.din(i))).collect();
+            let le: Vec<Bit> = (0..lines)
+                .map(|i| {
+                    if m.n_le > 1 {
+                        self.bit_in(c, m.le(i))
+                    } else {
+                        Bit::One
+                    }
+                })
+                .collect();
+            let CompState::Ram { mem, last_clk } = &mut self.state[self.sidx[c] as usize] else {
+                return;
+            };
+            let triggered = Self::trigger(last_clk, clk, a.falling, a.level);
+            if triggered && we == Bit::One && !misaligned {
+                if let Some(ad) = good {
+                    for i in 0..lines {
+                        if lines > 1 && le[i] == Bit::Zero {
+                            continue;
+                        }
+                        mem.set(ad + i as u64, to_long(&din[i]) & mask(w));
+                    }
+                }
+            }
+            let enabled = m.separate || oe != Bit::Zero;
+            let outs: Vec<Value> = (0..lines)
+                .map(|i| match good {
+                    Some(ad) if enabled && !misaligned => {
+                        Value::from_u64(w, mem.get(ad + i as u64))
+                    }
+                    Some(_) if enabled => Value::error(w),
+                    None if enabled && addr.has_error() => Value::error(w),
+                    _ => Value::floating(w),
+                })
+                .collect();
+            for (i, v) in outs.into_iter().enumerate() {
+                self.output(c, m.dout(i), v);
+            }
+            return;
+        }
+        let din = self.input(c, m.din(0));
+        let be: Vec<Bit> = (0..m.n_be).map(|i| self.bit_in(c, m.be(i))).collect();
         let CompState::Ram { mem, last_clk } = &mut self.state[self.sidx[c] as usize] else {
             return;
         };
-        if clr == Bit::One {
-            *mem = MemImage::default();
-        }
         let edge = !a.level && Self::trigger(last_clk, clk, a.falling, false);
         let we_async =
             a.level && ((!a.falling && we == Bit::One) || (a.falling && we == Bit::Zero));
@@ -1433,10 +1804,21 @@ impl Simulator {
         let mut new = old;
         if let Some(ad) = good {
             if we_trig {
-                new = to_long(&din) & mask(w);
-                mem.set(ad, new);
+                let d = to_long(&din) & mask(w);
+                if be.is_empty() {
+                    new = d;
+                } else {
+                    for (i, &b) in be.iter().enumerate() {
+                        if b == Bit::One {
+                            let byte = 0xffu64 << (i * 8);
+                            new = (new & !byte) | (d & byte);
+                        }
+                    }
+                }
+                mem.set(ad, new & mask(w));
             }
         }
+        let sep = m.separate;
         let out: Option<Value> = if oe == Bit::Zero {
             if !sep || a.bus == RamBus::SeparateControlled {
                 Some(Value::floating(w))
@@ -1458,8 +1840,132 @@ impl Simulator {
             None
         };
         if let Some(v) = out {
-            self.output(c, i_dout, v);
+            self.output(c, m.dout(0), v);
         }
+    }
+
+    /// Shift register, following Logisim's `ShiftRegister.propagate`.
+    fn eval_shift_register(&mut self, c: usize, a: &crate::component::Attrs) {
+        let len = a.length.max(1) as usize;
+        let (clk, sh, clr) = (self.bit_in(c, 2), self.bit_in(c, 1), self.bit_in(c, 3));
+        let ld = if a.parallel {
+            self.bit_in(c, 5)
+        } else {
+            Bit::Zero
+        };
+        let input = self.input(c, 0);
+        let loads: Vec<Value> = if a.parallel && ld == Bit::One {
+            (0..len).map(|i| self.input(c, 6 + 2 * i)).collect()
+        } else {
+            vec![]
+        };
+        let CompState::ShiftReg {
+            vals,
+            pos,
+            last_clk,
+        } = &mut self.state[self.sidx[c] as usize]
+        else {
+            return;
+        };
+        let edge = Self::trigger(last_clk, clk, a.falling, false);
+        let n = vals.len();
+        let push = |vals: &mut Vec<Value>, pos: &mut usize, v: Value| {
+            vals[*pos] = v;
+            *pos = if *pos + 1 >= n { 0 } else { *pos + 1 };
+        };
+        if clr == Bit::One {
+            vals.iter_mut().for_each(|v| *v = Value::zero(a.width));
+            *pos = 0;
+        } else if edge {
+            if !loads.is_empty() {
+                vals.iter_mut().for_each(|v| *v = Value::zero(a.width));
+                *pos = 0;
+                for i in (0..len).rev() {
+                    push(vals, pos, loads[i]);
+                }
+            } else if sh != Bit::Zero {
+                push(vals, pos, input);
+            }
+        }
+        // stage k counted from the output end
+        let get = |k: usize| vals[(*pos + k) % n];
+        let out = get(0);
+        let stages: Vec<Value> = if a.parallel {
+            let count = if a.classic { len } else { len - 1 };
+            (0..count).map(|i| get(len - 1 - i)).collect()
+        } else {
+            vec![]
+        };
+        self.output(c, 4, out);
+        for (i, v) in stages.into_iter().enumerate() {
+            self.output(c, 6 + 2 * i + 1, v);
+        }
+    }
+
+    /// Type characters into a keyboard component (Enter = newline, backspace = 8).
+    pub fn keyboard_type(&mut self, inst: u32, comp: usize, text: &str) {
+        let Some(f) = self.flat(inst, comp) else {
+            return;
+        };
+        let cap = self.design.comps[f].attrs.buflen.max(1) as usize;
+        if let Some(CompState::Keyboard { buf, .. }) = self.state_mut(f) {
+            for ch in text.chars() {
+                let b = match ch {
+                    '\r' | '\n' => b'\n',
+                    c if (c as u32) < 128 => c as u8,
+                    _ => b'?',
+                };
+                if buf.len() < cap {
+                    buf.push(b);
+                }
+            }
+            self.mark_dirty(f as u32);
+            self.propagate();
+        }
+    }
+
+    /// Characters waiting in a keyboard's buffer.
+    pub fn keyboard_buffer(&self, inst: u32, comp: usize) -> String {
+        match self.state_in(inst, comp) {
+            CompState::Keyboard { buf, .. } => buf.iter().map(|&b| b as char).collect(),
+            _ => String::new(),
+        }
+    }
+}
+
+/// Logisim's `TtyState.add`.
+fn tty_add(done: &mut [String], row: &mut usize, cur: &mut String, ch: u8, cols: usize) {
+    let commit = |done: &mut [String], row: &mut usize, cur: &mut String| {
+        if done.is_empty() {
+            cur.clear();
+            return;
+        }
+        if *row >= done.len() {
+            done.rotate_left(1);
+            let last = done.len() - 1;
+            done[last] = std::mem::take(cur);
+        } else {
+            done[*row] = std::mem::take(cur);
+            *row += 1;
+        }
+    };
+    match ch {
+        12 => {
+            *row = 0;
+            cur.clear();
+            done.iter_mut().for_each(|r| r.clear());
+        }
+        8 => {
+            cur.pop();
+        }
+        b'\n' | b'\r' => commit(done, row, cur),
+        c if c >= 0x20 && c != 0x7f => {
+            if cur.chars().count() == cols {
+                commit(done, row, cur);
+            }
+            cur.push(c as char);
+        }
+        _ => {}
     }
 }
 

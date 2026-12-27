@@ -224,6 +224,8 @@ fn random_circuit(rng: &mut Rng, name: &str, max_bits: u8, child: Option<&Circui
                 a.addr_width = rng.pick(&[2u8, 3, 4]);
                 a.width = rng.pick(&[1u8, 2, 3, 8]);
                 a.classic = rng.chance(50);
+                a.line = rng.pick(&[1u8, 1, 2, 4, 8]);
+                a.misaligned = rng.chance(50);
                 let mut img = logisim_core::MemImage::default();
                 for ad in 0..(1u64 << a.addr_width) {
                     if rng.chance(70) {

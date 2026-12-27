@@ -12,6 +12,7 @@ pub mod mem;
 pub mod netlist;
 pub mod sim;
 pub mod subcirc;
+pub mod testvec;
 pub mod value;
 pub mod wires;
 

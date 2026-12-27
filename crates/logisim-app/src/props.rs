@@ -244,6 +244,39 @@ pub fn edit(ui: &mut egui::Ui, comp: &mut Component) {
                     });
                     appearance(ui, a);
                     if kind == Kind::Ram {
+                        row(ui, "Enables", |ui| {
+                            option(
+                                ui,
+                                "enables",
+                                &mut a.line_enables,
+                                &[
+                                    (false, "Byte enables / single word"),
+                                    (true, "Line enables (multi-word lines)"),
+                                ],
+                            )
+                        });
+                    }
+                    if kind == Kind::Rom || a.line_enables {
+                        row(ui, "Words per line", |ui| {
+                            option(
+                                ui,
+                                "line",
+                                &mut a.line,
+                                &[(1, "1"), (2, "2"), (4, "4"), (8, "8")],
+                            )
+                        });
+                        if a.line > 1 {
+                            row(ui, "Allow misaligned", |ui| {
+                                ui.checkbox(&mut a.misaligned, "");
+                            });
+                        }
+                    }
+                    if kind == Kind::Ram && !a.line_enables && a.width >= 9 && !a.level {
+                        row(ui, "Byte-enable pins", |ui| {
+                            ui.checkbox(&mut a.byte_enables, "");
+                        });
+                    }
+                    if kind == Kind::Ram {
                         row(ui, "Data interface", |ui| {
                             option(
                                 ui,
@@ -390,6 +423,77 @@ pub fn edit(ui: &mut egui::Ui, comp: &mut Component) {
                     });
                     row(ui, "Active low", |ui| {
                         ui.checkbox(&mut a.active_low, "");
+                    });
+                }
+                Kind::ShiftRegister => {
+                    row(ui, "Stages", |ui| {
+                        ui.add(egui::DragValue::new(&mut a.length).range(1..=64));
+                    });
+                    row(ui, "Parallel load", |ui| {
+                        ui.checkbox(&mut a.parallel, "");
+                    });
+                    trigger(ui, a, false);
+                    appearance(ui, a);
+                }
+                Kind::Random => {
+                    row(ui, "Seed (0 = time)", |ui| {
+                        ui.add(
+                            egui::DragValue::new(&mut a.seed)
+                                .range(i32::MIN as i64..=i32::MAX as i64),
+                        );
+                    });
+                    trigger(ui, a, false);
+                    appearance(ui, a);
+                }
+                Kind::Keyboard => {
+                    row(ui, "Buffer length", |ui| {
+                        ui.add(egui::DragValue::new(&mut a.buflen).range(1..=256));
+                    });
+                    trigger(ui, a, false);
+                    ui.label(egui::RichText::new("Poke it, then type. Esc stops typing.").weak());
+                }
+                Kind::Tty => {
+                    row(ui, "Rows", |ui| {
+                        ui.add(egui::DragValue::new(&mut a.rows).range(1..=48));
+                    });
+                    row(ui, "Columns", |ui| {
+                        ui.add(egui::DragValue::new(&mut a.cols).range(1..=120));
+                    });
+                    trigger(ui, a, false);
+                }
+                Kind::LedMatrix => {
+                    row(ui, "Input", |ui| {
+                        option(
+                            ui,
+                            "minput",
+                            &mut a.matrix_input,
+                            &[(0, "Columns"), (1, "Rows"), (2, "Select rows/columns")],
+                        )
+                    });
+                    row(ui, "Rows", |ui| {
+                        ui.add(egui::DragValue::new(&mut a.rows).range(1..=64));
+                    });
+                    row(ui, "Columns", |ui| {
+                        ui.add(egui::DragValue::new(&mut a.cols).range(1..=64));
+                    });
+                    row(ui, "Inputs at", |ui| {
+                        option(
+                            ui,
+                            "msel",
+                            &mut a.select_bl,
+                            &[(true, "Bottom / left"), (false, "Top / right")],
+                        )
+                    });
+                    row(ui, "Persistence (ticks)", |ui| {
+                        ui.add(egui::DragValue::new(&mut a.persist).range(0..=1_000_000));
+                    });
+                    row(ui, "Dot shape", |ui| {
+                        option(
+                            ui,
+                            "mdot",
+                            &mut a.dot_shape,
+                            &[(0, "Circle"), (1, "Square"), (2, "Padded square")],
+                        )
                     });
                 }
                 Kind::HexDigit => row(ui, "Decimal point", |ui| {

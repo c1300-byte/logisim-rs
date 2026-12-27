@@ -13,10 +13,17 @@ def table(cmd):
 
 def canon(v):
     # Logisim prints wide values in hex (0x94); we print binary. Compare numerically.
+    # A hex digit that isn't fully defined is printed as U or E; compare those by the
+    # kinds of undefined bits they contain.
     if v.startswith("0x"):
-        return int(v, 16)
+        try:
+            return int(v, 16)
+        except ValueError:
+            return "?" + "".join(sorted(set(v[2:]) & {"U", "E"}))
     if v and set(v) <= {"0", "1"}:
         return int(v, 2)
+    if set(v) & {"U", "E"}:
+        return "?" + "".join(sorted(set(v) & {"U", "E"}))
     return v
 
 def normalise(head, rows, ins):

@@ -16,7 +16,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
-use logisim_core::component::{Component, Kind, RamBus};
+use logisim_core::component::{Component, Kind, MemLayout, RamBus};
 use logisim_core::netlist::{NetId, Netlist};
 use logisim_core::value::mask;
 use logisim_core::{Circuit, PortDir, Project, Pt};
@@ -297,8 +297,29 @@ fn tag(k: Kind) -> &'static str {
         Kind::Button => "btn",
         Kind::DipSwitch => "dip",
         Kind::Subcircuit => "u",
+        Kind::ShiftRegister => "srg",
+        Kind::Random => "rng",
+        Kind::Keyboard => "kbd",
+        Kind::Tty => "tty",
+        Kind::LedMatrix => "matrix",
         _ => "x",
     }
+}
+
+/// `expr` if it is a plain name; otherwise a new wire holding it, so that bits of it
+/// can be selected (Verilog can't index a concatenation or a literal).
+fn as_name(expr: String, w: u8, decls: &mut String, names: &mut Names, hint: &str) -> String {
+    let plain = expr
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && expr.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+    if plain {
+        return expr;
+    }
+    let n = names.fresh(hint);
+    let _ = writeln!(decls, "  wire {}{n} = {expr};", range(w));
+    n
 }
 
 fn ext_to(expr: &str, w: u8, signed: bool, to: u8, sign_bit: &str) -> String {
@@ -487,6 +508,39 @@ fn gen_module(
                     out_assign.push((dp, 1, i, 1));
                 }
             }
+            Kind::Keyboard => {
+                // the board supplies characters; the circuit says when it reads one
+                let name = names.fresh(&base_name(k, &mut counters));
+                let data = names.fresh(&format!("{name}_data"));
+                let avail = names.fresh(&format!("{name}_avail"));
+                iface.extra.push((data.clone(), true, 7));
+                iface.extra.push((avail.clone(), true, 1));
+                g.add_signal(i, 4, data, 7);
+                g.add_signal(i, 3, avail, 1);
+                for (pi, suffix) in [(2usize, "read"), (0, "clear")] {
+                    if g.connected(i, pi) {
+                        let n = names.fresh(&format!("{name}_{suffix}"));
+                        iface.extra.push((n.clone(), false, 1));
+                        out_assign.push((n, 1, i, pi));
+                    }
+                }
+            }
+            Kind::Tty => {
+                let name = names.fresh(&base_name(k, &mut counters));
+                for (pi, suffix, w) in [(3usize, "data", 7u8), (2, "write", 1), (0, "clear", 1)] {
+                    let n = names.fresh(&format!("{name}_{suffix}"));
+                    iface.extra.push((n.clone(), false, w));
+                    out_assign.push((n, w, i, pi));
+                }
+            }
+            Kind::LedMatrix => {
+                let name = names.fresh(&base_name(k, &mut counters));
+                for (pi, spec) in k.ports().iter().enumerate() {
+                    let n = names.fresh(&format!("{name}_{}", spec.name));
+                    iface.extra.push((n.clone(), false, spec.width));
+                    out_assign.push((n, spec.width, i, pi));
+                }
+            }
             Kind::SevenSegment => {
                 let name = names.fresh(&k.label_or(&format!("seg{}", i)));
                 if k.attrs.bus_input {
@@ -525,7 +579,10 @@ fn gen_module(
             | Kind::Tunnel
             | Kind::Splitter
             | Kind::Probe
-            | Kind::Led => continue,
+            | Kind::Led
+            | Kind::Keyboard
+            | Kind::Tty
+            | Kind::LedMatrix => continue,
             Kind::Foreign => {
                 let (lib, name) = k.attrs.foreign.clone().unwrap_or_default();
                 g.warnings.push(format!(
@@ -695,8 +752,8 @@ fn gen_module(
             }
             Kind::BitExtender => {
                 let out = g.sig(i, 0);
-                let x = g.input(i, 1);
                 let iw = a.in_width;
+                let x = as_name(g.input(i, 1), iw, &mut decls, &mut names, "ext_in");
                 let _ = writeln!(decls, "  wire {}{out};", range(w));
                 let rhs = if w <= iw {
                     if iw == 1 {
@@ -829,8 +886,15 @@ fn gen_module(
                 }
             }
             Kind::Multiplier => {
-                let (x, y) = (g.input(i, 0), g.input(i, 1));
-                let cin = g.input_or(i, 3, &literal(w, 0));
+                let x = as_name(g.input(i, 0), w, &mut decls, &mut names, "mul_a");
+                let y = as_name(g.input(i, 1), w, &mut decls, &mut names, "mul_b");
+                let cin = as_name(
+                    g.input_or(i, 3, &literal(w, 0)),
+                    w,
+                    &mut decls,
+                    &mut names,
+                    "mul_c",
+                );
                 let (lo, hi) = (g.sig(i, 2), g.sig(i, 4));
                 let (sa, sb) = (a.mode != 1, a.mode == 0);
                 let w2 = w * 2;
@@ -1016,73 +1080,174 @@ fn gen_module(
                     &stmt,
                 );
             }
-            Kind::Rom => {
-                let data = g.sig(i, 1);
+            Kind::Rom | Kind::Ram => {
+                let m = MemLayout::of(kind, a);
+                let first = g.sig(i, m.dout(0));
                 let addr = g.input(i, 0);
-                let mem = names.fresh(&format!("{data}_mem"));
-                let depth = 1u64 << a.addr_width;
-                let _ = writeln!(
-                    decls,
-                    "  wire {}{data};\n  reg  {}{mem} [0:{}];",
-                    range(w),
-                    range(w),
-                    depth - 1
-                );
+                let mem = names.fresh(&format!("{first}_mem"));
+                let lines = m.n_dout as u64;
+                // extra words past the end read as 0, like Logisim, for multi-word lines
+                let depth = (1u64 << a.addr_width) + lines - 1;
+                let _ = writeln!(decls, "  reg  {}{mem} [0:{}];", range(w), depth - 1);
                 let _ = writeln!(seq, "  integer {mem}_i;\n  initial begin\n    for ({mem}_i = 0; {mem}_i < {depth}; {mem}_i = {mem}_i + 1) {mem}[{mem}_i] = {};", literal(w, 0));
                 for (ad, v) in a.contents.iter_nonzero() {
                     let _ = writeln!(seq, "    {mem}[{ad}] = {};", literal(w, v));
                 }
                 let _ = writeln!(seq, "  end");
-                let _ = writeln!(body, "  assign {data} = {mem}[{addr}];");
-            }
-            Kind::Ram => {
-                let sep = a.bus != RamBus::Bidir;
-                let base = if sep { 3 } else { 2 };
-                let dout = g.sig(i, 1);
-                let addr = g.input(i, 0);
-                let din = if sep { g.input(i, 2) } else { dout.clone() };
-                let oe = g.input_or(i, base, "1'b1");
-                let we = g.input_or(i, base + 1, "1'b0");
-                let clk = if a.level {
-                    None
-                } else {
-                    Some(g.input(i, base + 2))
+                let at = |i2: u64| {
+                    if i2 == 0 {
+                        addr.clone()
+                    } else {
+                        format!("{addr} + {i2}")
+                    }
                 };
-                let mem = names.fresh(&format!("{dout}_mem"));
+                let misalign = if lines > 1 && !a.misaligned {
+                    Some(format!("({addr} % {lines} != 0)"))
+                } else {
+                    None
+                };
+                if kind == Kind::Rom {
+                    for li in 0..m.n_dout {
+                        let d = g.sig(i, m.dout(li));
+                        let rd = format!("{mem}[{}]", at(li as u64));
+                        let e = match &misalign {
+                            Some(mis) => format!("{mis} ? {{{w}{{1'bx}}}} : {rd}"),
+                            None => rd,
+                        };
+                        let _ = writeln!(decls, "  wire {}{d};", range(w));
+                        let _ = writeln!(body, "  assign {d} = {e};");
+                    }
+                    continue;
+                }
+                let oe = m
+                    .oe()
+                    .map(|ix| g.input_or(i, ix, "1'b1"))
+                    .unwrap_or("1'b1".into());
+                let we = m
+                    .we()
+                    .map(|ix| g.input_or(i, ix, "1'b0"))
+                    .unwrap_or("1'b0".into());
+                let clk = m.clk().map(|ix| g.input(i, ix));
+                if m.has_clr {
+                    g.warnings
+                        .push(format!("RAM {first}: the clear pin is not exported"));
+                }
+                if !m.separate {
+                    g.warnings.push(format!(
+                        "RAM {first}: bidirectional data bus is modelled as a tri-state wire"
+                    ));
+                }
+                if m.line_mode {
+                    // line enables: reads are combinational, writes happen on the clock
+                    let mut writes = String::new();
+                    for li in 0..m.n_dout {
+                        let din = if m.separate {
+                            g.input(i, m.din(li))
+                        } else {
+                            g.sig(i, m.dout(li))
+                        };
+                        let le = if m.n_le > 1 {
+                            g.input_or(i, m.le(li), "1'b1")
+                        } else {
+                            "1'b1".into()
+                        };
+                        let _ =
+                            writeln!(writes, "      if ({le}) {mem}[{}] <= {din};", at(li as u64));
+                    }
+                    let guard = match &misalign {
+                        Some(mis) => format!("{we} && !{mis}"),
+                        None => we.clone(),
+                    };
+                    match (&clk, a.level) {
+                        (Some(clk), false) => {
+                            let edge = if a.falling { "negedge" } else { "posedge" };
+                            let _ = writeln!(seq, "  always @({edge} {clk}) begin\n    if ({guard}) begin\n{writes}    end\n  end");
+                        }
+                        (Some(clk), true) => {
+                            g.warnings.push(format!(
+                                "RAM {first}: level-triggered writes become a latch"
+                            ));
+                            let lvl = if a.falling {
+                                format!("~{clk}")
+                            } else {
+                                clk.clone()
+                            };
+                            let _ = writeln!(seq, "  always @* begin\n    if ({lvl} && {guard}) begin\n{}    end\n  end", writes.replace("<=", "="));
+                        }
+                        _ => {}
+                    }
+                    for li in 0..m.n_dout {
+                        let d = g.sig(i, m.dout(li));
+                        let rd = format!("{mem}[{}]", at(li as u64));
+                        let val = match &misalign {
+                            Some(mis) => format!("({mis} ? {{{w}{{1'bx}}}} : {rd})"),
+                            None => rd,
+                        };
+                        let drive = if m.separate {
+                            val
+                        } else {
+                            format!("{oe} ? {val} : {}", zs(w))
+                        };
+                        let _ = writeln!(decls, "  wire {}{d};", range(w));
+                        let _ = writeln!(body, "  assign {d} = {drive};");
+                    }
+                    continue;
+                }
+                let dout = first.clone();
+                let din = if m.separate {
+                    g.input(i, m.din(0))
+                } else {
+                    dout.clone()
+                };
                 let rd = names.fresh(&format!("{dout}_q"));
-                let depth = 1u64 << a.addr_width;
                 let _ = writeln!(
                     decls,
-                    "  reg  {}{mem} [0:{}];\n  reg  {}{rd} = {};\n  wire {}{dout};",
-                    range(w),
-                    depth - 1,
+                    "  reg  {}{rd} = {};\n  wire {}{dout};",
                     range(w),
                     literal(w, 0),
                     range(w)
                 );
-                if !a.contents.is_empty() {
-                    let _ = writeln!(seq, "  initial begin");
-                    for (ad, v) in a.contents.iter_nonzero() {
-                        let _ = writeln!(seq, "    {mem}[{ad}] = {};", literal(w, v));
+                // byte enables write only the selected bytes
+                let write = if m.n_be == 0 {
+                    format!("{mem}[{addr}] <= {din};")
+                } else {
+                    let mut parts = String::from("begin");
+                    for b in 0..m.n_be {
+                        let be = g.input_or(i, m.be(b), "1'b0");
+                        let hi = ((b + 1) * 8).min(w as usize) - 1;
+                        let lo = b * 8;
+                        let _ = write!(
+                            parts,
+                            " if ({be}) {mem}[{addr}][{hi}:{lo}] <= {din}[{hi}:{lo}];"
+                        );
                     }
-                    let _ = writeln!(seq, "  end");
-                }
-                if a.clear_pin {
-                    g.warnings
-                        .push(format!("RAM {dout}: the clear pin is not exported"));
-                }
+                    parts.push_str(" end");
+                    parts
+                };
                 match clk {
                     Some(clk) => {
                         let edge = if a.falling { "negedge" } else { "posedge" };
-                        let _ = writeln!(
-                            seq,
-                            "  always @({edge} {clk}) begin\n    if ({we}) {mem}[{addr}] <= {din};"
-                        );
+                        let _ =
+                            writeln!(seq, "  always @({edge} {clk}) begin\n    if ({we}) {write}");
                         if !a.async_read {
-                            let rv = if a.read_after_write {
+                            let rv = if !a.read_after_write {
+                                format!("{mem}[{addr}]")
+                            } else if m.n_be == 0 {
                                 format!("{we} ? {din} : {mem}[{addr}]")
                             } else {
-                                format!("{mem}[{addr}]")
+                                // the word as it is after this write: enabled bytes are new
+                                let parts: Vec<String> = (0..m.n_be)
+                                    .rev()
+                                    .map(|b| {
+                                        let be = g.input_or(i, m.be(b), "1'b0");
+                                        let hi = ((b + 1) * 8).min(w as usize) - 1;
+                                        let lo = b * 8;
+                                        format!(
+                                            "({be} ? {din}[{hi}:{lo}] : {mem}[{addr}][{hi}:{lo}])"
+                                        )
+                                    })
+                                    .collect();
+                                format!("{we} ? {{{}}} : {mem}[{addr}]", parts.join(", "))
                             };
                             let _ = writeln!(seq, "    if ({oe}) {rd} <= {rv};");
                         }
@@ -1099,20 +1264,116 @@ fn gen_module(
                         } else {
                             we.clone()
                         };
-                        let _ = writeln!(seq, "  always @* begin\n    if ({lvl}) {mem}[{addr}] = {din};\n    {rd} = {mem}[{addr}];\n  end");
+                        let _ = writeln!(seq, "  always @* begin\n    if ({lvl}) {}\n    {rd} = {mem}[{addr}];\n  end", write.replace("<=", "="));
                     }
                 }
-                let drive = if sep && a.bus == RamBus::Separate {
+                let drive = if m.separate && a.bus == RamBus::Separate {
                     rd.clone()
                 } else {
                     format!("{oe} ? {rd} : {}", zs(w))
                 };
                 let _ = writeln!(body, "  assign {dout} = {drive};");
-                if !sep {
-                    g.warnings.push(format!(
-                        "RAM {dout}: bidirectional data bus is modelled as a tri-state wire"
-                    ));
+            }
+            Kind::ShiftRegister => {
+                let len = a.length.max(1) as usize;
+                let out = g.sig(i, 4);
+                let base = out.clone();
+                let stages: Vec<String> = (0..len)
+                    .map(|k2| names.fresh(&format!("{base}_s{k2}")))
+                    .collect();
+                for st in &stages {
+                    let _ = writeln!(decls, "  reg  {}{st} = {};", range(w), literal(w, 0));
                 }
+                let _ = writeln!(decls, "  wire {}{out};", range(w));
+                let _ = writeln!(body, "  assign {out} = {};", stages[len - 1]);
+                if a.parallel {
+                    let count = if a.classic { len } else { len - 1 };
+                    for k2 in 0..count {
+                        let q = g.sig(i, 6 + 2 * k2 + 1);
+                        let _ = writeln!(decls, "  wire {}{q};", range(w));
+                        let _ = writeln!(body, "  assign {q} = {};", stages[k2]);
+                    }
+                }
+                let clk = g.input(i, 2);
+                let sh = g.input_or(i, 1, "1'b1");
+                let din = g.input(i, 0);
+                let clr = g.connected(i, 3).then(|| g.input(i, 3));
+                let edge = if a.falling { "negedge" } else { "posedge" };
+                let mut sens = format!("{edge} {clk}");
+                if let Some(r) = &clr {
+                    let _ = write!(sens, " or posedge {r}");
+                }
+                let _ = writeln!(seq, "  always @({sens}) begin");
+                let mut pre = "    ";
+                if let Some(r) = &clr {
+                    let zero = literal(w, 0);
+                    let all: Vec<String> =
+                        stages.iter().map(|st| format!("{st} <= {zero};")).collect();
+                    let _ = writeln!(seq, "    if ({r}) begin {} end", all.join(" "));
+                    pre = "    else ";
+                }
+                if a.parallel {
+                    let ld = g.input_or(i, 5, "1'b0");
+                    let loads: Vec<String> = (0..len)
+                        .map(|k2| {
+                            let d = g.input_or(i, 6 + 2 * k2, &literal(w, 0));
+                            format!("{} <= {d};", stages[k2])
+                        })
+                        .collect();
+                    let _ = writeln!(seq, "{pre}if ({ld}) begin {} end", loads.join(" "));
+                    pre = "    else ";
+                }
+                let mut shifts = vec![format!("{} <= {din};", stages[0])];
+                for k2 in 1..len {
+                    shifts.push(format!("{} <= {};", stages[k2], stages[k2 - 1]));
+                }
+                let _ = writeln!(seq, "{pre}if ({sh}) begin {} end\n  end", shifts.join(" "));
+            }
+            Kind::Random => {
+                let out = g.sig(i, 0);
+                let st = names.fresh(&format!("{out}_state"));
+                let val = names.fresh(&format!("{out}_value"));
+                let mut seed = a.seed as i32 as i64 as u64 & ((1u64 << 48) - 1);
+                if seed == 0 {
+                    g.warnings.push(format!(
+                        "random generator {out}: seed 0 means a time-based seed in the simulator; the Verilog uses 1"
+                    ));
+                    seed = 1;
+                }
+                let _ = writeln!(
+                    decls,
+                    "  reg  [47:0] {st} = 48'd{seed};\n  reg  [31:0] {val} = 32'd{};\n  wire {}{out};",
+                    seed as u32,
+                    range(w)
+                );
+                let clk = g.input(i, 1);
+                let next = g.input_or(i, 2, "1'b1");
+                let rst = g.connected(i, 3).then(|| g.input(i, 3));
+                let edge = if a.falling { "negedge" } else { "posedge" };
+                let mut sens = format!("{edge} {clk}");
+                if let Some(r) = &rst {
+                    let _ = write!(sens, " or posedge {r}");
+                }
+                let step = format!(
+                    "begin {st} <= {st} * 48'h5DEECE66D + 48'hB; {val} <= ({st} * 48'h5DEECE66D + 48'hB) >> 12; end"
+                );
+                let _ = writeln!(seq, "  always @({sens}) begin");
+                match &rst {
+                    Some(r) => {
+                        let _ = writeln!(seq, "    if ({r}) begin {st} <= 48'd{seed}; {val} <= 32'd{}; end\n    else if ({next}) {step}", seed as u32);
+                    }
+                    None => {
+                        let _ = writeln!(seq, "    if ({next}) {step}");
+                    }
+                }
+                let _ = writeln!(seq, "  end");
+                // the 32-bit value is sign-extended to wider outputs, as in Logisim
+                let e = if w > 32 {
+                    format!("{{{{{}{{{val}[31]}}}}, {val}}}", w - 32)
+                } else {
+                    format!("{val}[{}:0]", w - 1)
+                };
+                let _ = writeln!(body, "  assign {out} = {e};");
             }
             Kind::Subcircuit => {
                 let Some(child) = p.circuit_index(&a.circuit) else {
